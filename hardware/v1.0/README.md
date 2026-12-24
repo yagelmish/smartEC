@@ -137,7 +137,7 @@ hardware/v1.0/
     └── smartMeterPCB.eprj2                         # EasyEDA Pro project source file
 ```
 
-### Ordering PCBs (JLCPCB / PCBWay)
+### Ordering PCBs (NextPCB)
 1. Upload [`fabrication/Gerber_SmartECnew_2026-11-19.zip`](fabrication/Gerber_SmartECnew_2026-11-19.zip) directly to your PCB fabrication house.
 2. Recommended standard parameters:
    - **Layers:** `2`
