@@ -17,8 +17,9 @@
 // ==============================================================================
 // הגדרת הדפסות Serial (Serial Debug)
 // ==============================================================================
-// מופעל כעת עבור שידור לוגים סריאליים לבקר ה-Logger הנוסף דרך פין TX (GPIO 21)
-#define ENABLE_SERIAL_DEBUG
+// כבוי כעת (ללא הדפסות ל-USB Serial וללא שידור לוגים לבקר ה-Logger)
+// להפעלה מחדש לצורכי דיבאגינג / לוגר: הסר את ההערה מהשורה הבאה
+// #define ENABLE_SERIAL_DEBUG
 
 #ifndef ENABLE_SERIAL_DEBUG
 struct NullSerial
@@ -57,14 +58,42 @@ PubSubClient mqttClient(espClient);
 #define C3_WIFI_TX_POWER WIFI_POWER_8_5dBm
 
 // ==============================================================================
-// 1. הגדרת זמני דגימה ורישום נתונים ב-RTC (השאר רק שורה אחת פעילה):
+// תיעוד מצב פעולה נוכחי + הוראות חזרה ללוגיקה המקורית ([LEGACY_BATCH_MODE])
 // ==============================================================================
-#define TIME_TO_SLEEP_SEC 3600ULL // מצב רגיל - דגימה ורישום נתונים כל שעה (3600 שניות)
-// #define TIME_TO_SLEEP_SEC 30ULL // מצב בדיקה - דגימה ורישום נתונים כל חצי דקה (30 שניות)
+// מצב פעיל כעת (מצב פשוט - Simple Daily Mode):
+//   - כל שעה (TIME_TO_SLEEP_SEC): שמירת pulse_count לזיכרון ה-Flash ללא הפעלת Wi-Fi.
+//   - כל 24 שעות (DAILY_TX_INTERVAL_SEC): שידור JSON פשוט ל-ThingsBoard הכולל:
+//     total_kwh, battery_voltage, ובמקרה של עלייה מנפילת מתח גם alert="power_loss_detected".
+//   - ללא אגירת רשומות HourlyRecord ב-RTC וללא סנכרון NTP (ThingsBoard חותם זמן בשרת).
+//   - לחיצה על כפתור שידור ידני (GPIO 5): משדרת מיד ללא איפוס מונה ה-24 שעות.
+//
+// כדי לחזור ללוגיקה המקורית (רשומות שעתיות ב-RTC + שידור מרוכז כל 12 שעות + NTP):
+//   חפש בקובץ זה את כל הבלוקים המסומנים ב-[LEGACY_BATCH_MODE] ובצע 5 צעדים:
+//   1. בחלק ההגדרות (למטה): הכנס להערה את DAILY_TX_* ו-hourly_save_count, והסר הערה
+//      מ-BATCH_TX_*, MAX_HOURLY_RECORDS, struct HourlyRecord ומשתני rtc_records.
+//   2. בפונקציה syncNtpTime(): הסר את ההערה העוטפת.
+//   3. בפונקציה sendHourlyData(): הסר את ההערה העוטפת והכנס להערה את sendDailyOrManualData().
+//   4. בפונקציות loadConfiguration() ו-setup(): החזר את כל שורות [LEGACY_BATCH_MODE] והכנס להערה
+//      את השורות החדשות (hourly_save_count / sendDailyOrManualData).
+//   5. צרוב מחדש את הקושחה לבקר.
+// ==============================================================================
 
 // ==============================================================================
-// 2. הגדרת מרווח שידור מרוכז ל-ThingsBoard (השאר רק שורה אחת פעילה):
+// 1. הגדרת זמן שמירה לפלאש (השאר רק שורה אחת פעילה):
 // ==============================================================================
+#define TIME_TO_SLEEP_SEC 3600ULL // מצב רגיל - התעוררות ושמירה לפלאש כל שעה (3600 שניות)
+// #define TIME_TO_SLEEP_SEC 30ULL // מצב בדיקה - התעוררות ושמירה לפלאש כל חצי דקה (30 שניות)
+
+// ==============================================================================
+// 2. הגדרת מרווח שידור יומי ל-ThingsBoard (השאר רק שורה אחת פעילה):
+// ==============================================================================
+#define DAILY_TX_INTERVAL_SEC (24 * 3600ULL) // מצב רגיל - שידור לשרת פעם ביום (כל 24 שעות)
+// #define DAILY_TX_INTERVAL_SEC (2 * 60ULL) // מצב בדיקה - שידור לשרת כל 2 דקות
+
+// חישוב אוטומטי של כמות המחזורים השעתיים הנדרשת להפעלת שידור יומי (24 במצב רגיל):
+#define DAILY_TX_HOURS_TARGET ((DAILY_TX_INTERVAL_SEC / TIME_TO_SLEEP_SEC) > 0 ? (DAILY_TX_INTERVAL_SEC / TIME_TO_SLEEP_SEC) : 1)
+
+/* [LEGACY_BATCH_MODE] - הגדרות אגירת רשומות ושידור מרוכז פעם ב-12 שעות:
 #define BATCH_TX_INTERVAL_SEC (12 * 3600ULL) // מצב רגיל - שידור מרוכז פעם ב-12 שעות
 // #define BATCH_TX_INTERVAL_SEC (2 * 60ULL) // מצב בדיקה - שידור מרוכז כל 2 דקות
 
@@ -82,6 +111,7 @@ struct HourlyRecord
   float avg_power_watts; // הספק ממוצע בשעה זו בוואט
   float battery_voltage; // מתח הסוללה שנמדד בשעה זו
 };
+*/
 
 // ============================================================
 // זיכרון RTC - נשמר ברציפות בזמן שינה עמוקה
@@ -89,14 +119,18 @@ struct HourlyRecord
 RTC_DATA_ATTR volatile uint32_t pulse_count = 0;
 RTC_DATA_ATTR uint16_t pulses_per_kwh_rtc = 100;
 RTC_DATA_ATTR float initial_kwh_rtc = 0.0f;
+RTC_DATA_ATTR bool pending_power_loss_alert = false;
+RTC_DATA_ATTR uint32_t last_sync_epoch_sec = 0; // חותמת זמן RTC של השמירה השעתית האחרונה
+RTC_DATA_ATTR uint32_t debounce_time_ms = 80;   // זמן סינון רעשים מותאם אישית (ברירת מחדל)
+RTC_DATA_ATTR float last_battery_voltage = 0.0f; // מתח סוללה אחרון שנמדד ונשמר בזיכרון RTC
+RTC_DATA_ATTR uint16_t hourly_save_count = 0;   // מונה מחזורים שעתיים מאז השידור היומי האחרון (0..24)
+
+/* [LEGACY_BATCH_MODE] - משתני RTC עבור אגירת רשומות ושידור מרוכז:
 RTC_DATA_ATTR uint32_t last_hourly_pulse_count = 0;
 RTC_DATA_ATTR uint32_t last_successful_tx_epoch_sec = 0; // חותמת זמן RTC של השידור המוצלח האחרון (לחישוב מדויק של הספק ממוצע)
-RTC_DATA_ATTR bool pending_power_loss_alert = false;
-RTC_DATA_ATTR uint32_t last_sync_epoch_sec = 0;             // חותמת זמן RTC שנשמרת בשינה
-RTC_DATA_ATTR uint32_t debounce_time_ms = 80;               // זמן סינון רעשים מותאם אישית (ברירת מחדל)
-RTC_DATA_ATTR float last_battery_voltage = 0.0f;            // מתח סוללה אחרון שנמדד ונשמר בזיכרון RTC
 RTC_DATA_ATTR HourlyRecord rtc_records[MAX_HOURLY_RECORDS]; // באפר רשומות לשידור מרוכז (לפחות 24 שעות)
 RTC_DATA_ATTR uint8_t rtc_records_count = 0;                // מספר הרשומות שנצברו כעת בבאפר
+*/
 
 float current_battery_voltage = 0.0f; // מתח סוללה במחזור הפעילות הנוכחי
 
@@ -116,54 +150,99 @@ const char config_html[] PROGMEM = R"rawliteral(
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>הגדרת מונה חשמל</title>
   <style>
+    :root { --bg:#f8fafc; --surface:#ffffff; --surface-muted:#f1f5f9; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --accent:#059669; --accent-hover:#047857; --accent-soft:#ecfdf5; --accent-border:#a7f3d0; --accent-text:#047857; --info-soft:#f0f9ff; --info-border:#bae6fd; --info-text:#0369a1; --danger:#e11d48; --danger-hover:#be123c; --danger-soft:#fff1f2; --danger-border:#fecdd3; --danger-text:#be123c; --ring:rgba(16,185,129,0.4); }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#0b1120; --surface:#111827; --surface-muted:#1e293b; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; --accent-soft:rgba(16,185,129,0.14); --accent-border:rgba(16,185,129,0.3); --accent-text:#6ee7b7; --info-soft:rgba(14,165,233,0.15); --info-border:rgba(14,165,233,0.3); --info-text:#7dd3fc; --danger-soft:rgba(244,63,94,0.12); --danger-border:rgba(244,63,94,0.3); --danger-text:#fda4af; }
+      input:not([readonly]):not([type="submit"]):not([type="checkbox"]) { background-color: var(--surface) !important; }
+    }
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 15px; color: #212529; }
-    .card { background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); width: 100%; max-width: 340px; }
-    h2 { margin-top: 0; margin-bottom: 8px; text-align: center; font-size: 20px; }
-    .badge-box { text-align: center; margin-bottom: 15px; }
-    .badge { display: inline-block; background: #e7f1ff; color: #0d6efd; font-size: 12px; font-weight: bold; padding: 3px 10px; border-radius: 20px; }
-    .badge-success { background: #d1e7dd; color: #0f5132; }
-    .instructions { background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 8px; padding: 14px; margin-bottom: 16px; line-height: 1.5; font-size: 14px; }
+    html, body { background: var(--bg); }
+    body { font-family: "Heebo", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; color: var(--text); -webkit-font-smoothing: antialiased; position: relative; overflow-x: hidden; }
+    .glow { pointer-events: none; position: fixed; width: 384px; height: 384px; border-radius: 9999px; filter: blur(64px); z-index: 0; }
+    .glow-a { top: -160px; left: -160px; background: rgba(16,185,129,0.10); }
+    .glow-b { bottom: -160px; right: -160px; background: rgba(20,184,166,0.10); }
+    .wrap { width: 100%; max-width: 400px; position: relative; z-index: 1; }
+    .brand { text-align: center; margin-bottom: 22px; }
+    .logo { width: 56px; height: 56px; margin: 0 auto 8px auto; border-radius: 16px; background: linear-gradient(135deg, #10b981, #0f766e); display: flex; align-items: center; justify-content: center; box-shadow: 0 10px 15px -3px rgba(5,150,105,0.25), 0 4px 6px -4px rgba(5,150,105,0.25); }
+    .logo svg { width: 28px; height: 28px; }
+    .brand-name { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; margin: 0; }
+    .brand-sub { font-size: 14px; color: var(--text-muted); margin-top: 6px; }
+    .card { background: var(--surface); border: 1px solid var(--border); padding: 24px; border-radius: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); width: 100%; }
+    @media (prefers-color-scheme: dark) { .card { box-shadow: 0 1px 2px rgba(0,0,0,0.35); } }
+    h2 { margin: 0 0 10px 0; text-align: center; font-size: 18px; font-weight: 800; letter-spacing: -0.015em; }
+    .badge-box { text-align: center; margin-bottom: 18px; }
+    .badge { display: inline-flex; align-items: center; background: var(--info-soft); color: var(--info-text); border: 1px solid var(--info-border); font-size: 12px; font-weight: 500; padding: 2px 10px; border-radius: 9999px; }
+    .badge-success { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-border); }
+    .instructions { background: var(--surface-muted); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 16px; line-height: 1.6; font-size: 14px; }
     .instructions p { margin: 0 0 10px 0; }
     .instructions p:last-child { margin-bottom: 0; font-weight: 500; }
-    .btn { display: block; width: 100%; padding: 11px; background: #007bff; color: white; border: none; border-radius: 6px; font-size: 15px; font-weight: bold; cursor: pointer; text-align: center; }
-    .btn:hover { background: #0056b3; }
-    .btn-retry { background: #dc3545; margin-top: 15px; }
-    .btn-retry:hover { background: #bb2d3b; }
-    
-    .status-area { display: none; text-align: center; padding: 15px 5px 5px 5px; }
-    .spinner { width: 44px; height: 44px; margin: 0 auto 12px auto; border: 4px solid #e9ecef; border-top: 4px solid #007bff; border-radius: 50%; animation: spin 0.9s linear infinite; }
+    .btn { display: flex; align-items: center; justify-content: center; width: 100%; height: 44px; padding: 0 20px; background: var(--accent); color: #ffffff; border: none; border-radius: 12px; font-family: inherit; font-size: 14px; font-weight: 600; cursor: pointer; text-align: center; box-shadow: 0 1px 2px rgba(0,0,0,0.05); transition: background-color 0.15s; }
+    .btn:hover { background: var(--accent-hover); }
+    .btn:active { background: #065f46; }
+    .btn-retry { background: var(--danger); margin-top: 16px; }
+    .btn-retry:hover { background: var(--danger-hover); }
+    .link-muted { color: var(--text-muted); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
+    .link-muted:hover { color: var(--text); }
+
+    .status-area { display: none; text-align: center; padding: 16px 4px 4px 4px; }
+    .spinner { width: 44px; height: 44px; margin: 0 auto 12px auto; border: 4px solid var(--surface-muted); border-top: 4px solid var(--accent); border-radius: 50%; animation: spin 0.9s linear infinite; }
     @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-    
+    .timer-label { margin-top: 12px; font-size: 13px; color: var(--text-muted); }
+    .timer-value { font-size: 24px; font-weight: 800; color: var(--accent); margin-top: 2px; font-variant-numeric: tabular-nums; letter-spacing: 0.02em; }
+
     .icon-svg { width: 52px; height: 52px; margin: 0 auto 10px auto; display: block; }
-    .status-title { font-weight: bold; font-size: 15px; margin-bottom: 5px; }
-    .status-sub { font-size: 13px; color: #6c757d; }
-    .error-msg { background: #fff5f5; border: 1px solid #f8d7da; border-radius: 8px; padding: 12px; color: #842029; font-size: 13.5px; line-height: 1.45; text-align: right; }
-    
-    label { font-size: 13px; font-weight: bold; display: block; margin-top: 10px; color: #495057; }
-    input { width: 100%; padding: 9px; margin-top: 5px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; font-size: 14px; }
-    input[readonly] { background-color: #e9ecef; color: #495057; cursor: not-allowed; border: 1px solid #ced4da; }
-    .field-hint { font-size: 11px; color: #198754; font-weight: bold; margin-top: 3px; display: block; }
-    input[type="submit"] { background: #007bff; color: white; border: none; margin-top: 18px; font-weight: bold; cursor: pointer; padding: 11px; border-radius: 6px; }
-    input[type="submit"]:hover { background: #0056b3; }
+    .ic-ok-circle { fill: var(--accent-soft); stroke: var(--accent); }
+    .ic-ok-mark { stroke: var(--accent); }
+    .ic-err-circle { fill: var(--danger-soft); stroke: var(--danger); }
+    .ic-err-mark { stroke: var(--danger); }
+    .ic-err-dot { fill: var(--danger); }
+    .status-title { font-weight: 700; font-size: 15px; margin-bottom: 4px; }
+    .status-ok { color: var(--accent); }
+    .status-sub { font-size: 13px; color: var(--text-muted); }
+    .status-next { margin-top: 6px; color: var(--accent); font-weight: 500; }
+    .error-msg { background: var(--danger-soft); border: 1px solid var(--danger-border); border-radius: 12px; padding: 12px; color: var(--danger-text); font-size: 13.5px; line-height: 1.5; text-align: right; }
+
+    label { font-size: 12px; font-weight: 600; display: block; margin-top: 12px; color: var(--text); }
+    input { font-family: inherit; }
+    input:not([type="checkbox"]) { width: 100%; height: 44px; padding: 0 12px; margin-top: 6px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); font-size: 14px; outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
+    input:not([type="checkbox"]):focus { border-color: #10b981; box-shadow: 0 0 0 3px var(--ring); }
+    input::placeholder { color: var(--text-muted); opacity: 0.7; }
+    input[readonly] { background-color: var(--surface-muted); color: var(--text-muted); cursor: not-allowed; }
+    input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+    .field-hint { font-size: 11px; color: var(--accent); font-weight: 600; margin-top: 4px; display: block; }
+    input[type="submit"] { background: var(--accent); color: #ffffff; border: none; margin-top: 20px; font-weight: 600; cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
+    input[type="submit"]:hover { background: var(--accent-hover); }
+    input[type="submit"]:focus { box-shadow: 0 0 0 3px var(--ring); }
+    .footer-note { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-top: 16px; }
+    .footer-note svg { width: 14px; height: 14px; }
   </style>
 </head>
 <body>
+  <div class="glow glow-a"></div>
+  <div class="glow glow-b"></div>
+  <div class="wrap">
+  <div class="brand">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+    </div>
+    <div class="brand-name">SmartEC</div>
+    <div class="brand-sub">ניהול וניטור מוני חשמל חכמים בזמן אמת</div>
+  </div>
   <div class="card">
     <!-- שלב 1: בדיקת תקינות החיבור ומדידת אורך פולס -->
     <div id="step1">
       <h2>הגדרת מונה חשמל</h2>
       <div class="badge-box"><span class="badge">שלב 1: בדיקת תקינות החיבור</span></div>
-      
+
       <div id="instBox" class="instructions">
         <p>חבר את מכשיר למונה החשמל שלך, ו<strong>הפעל מכשיר בעל צריכת חשמל גבוהה</strong> (דוד חשמל, מזגן וכדו').</p>
         <p>לאחר שחיברת את המונה לחץ כאן לבדיקת תקינות החיבור</p>
       </div>
 
       <button type="button" class="btn" id="startBtn" onclick="startCheck()">בדיקת תקינות החיבור</button>
-      
+
       <div id="skipBox" style="text-align: center; margin-top: 14px;">
-        <a href="javascript:void(0)" onclick="skipToManual()" style="color: #6c757d; font-size: 13px; text-decoration: underline;">דילוג על בדיקת החיבור (לא מומלץ)</a>
+        <a href="javascript:void(0)" onclick="skipToManual()" class="link-muted">דילוג על בדיקת החיבור (לא מומלץ)</a>
       </div>
 
       <!-- מצב טעינה / בדיקה -->
@@ -171,36 +250,36 @@ const char config_html[] PROGMEM = R"rawliteral(
         <div class="spinner"></div>
         <div class="status-title">בודק את החיבור למונה...</div>
         <div class="status-sub">מאמת את מדידת הצריכה...</div>
-        <div style="margin-top: 12px; font-size: 13px; color: #495057;">
+        <div class="timer-label">
           <div>זמן לסיום הבדיקה:</div>
-          <div id="timerCountdown" style="font-size: 22px; font-weight: bold; color: #0d6efd; margin-top: 2px; font-family: monospace;">2:00</div>
+          <div id="timerCountdown" class="timer-value">2:00</div>
         </div>
       </div>
 
       <!-- מצב הצלחה -->
       <div id="successArea" class="status-area">
         <svg class="icon-svg" viewBox="0 0 52 52">
-          <circle cx="26" cy="26" r="23" stroke="#198754" stroke-width="3" fill="#e8f5e9"/>
-          <path d="M14 27 l8 8 l16 -16" stroke="#198754" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle class="ic-ok-circle" cx="26" cy="26" r="23" stroke-width="3"/>
+          <path class="ic-ok-mark" d="M14 27 l8 8 l16 -16" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <div class="status-title" style="color:#198754;">חיבור תקין זוהה בהצלחה!</div>
+        <div class="status-title status-ok">חיבור תקין זוהה בהצלחה!</div>
         <div class="status-sub" id="pulseStats"></div>
-        <div class="status-sub" style="margin-top:6px; color:#0d6efd; font-weight:500;">עובר לשלב הזנת הפרטים...</div>
+        <div class="status-sub status-next">עובר לשלב הזנת הפרטים...</div>
       </div>
 
       <!-- מצב כשל / שגיאה -->
       <div id="errorArea" class="status-area">
         <svg class="icon-svg" viewBox="0 0 52 52">
-          <circle cx="26" cy="26" r="23" stroke="#dc3545" stroke-width="3" fill="#fff5f5"/>
-          <line x1="26" y1="15" x2="26" y2="30" stroke="#dc3545" stroke-width="3.5" stroke-linecap="round"/>
-          <circle cx="26" cy="37" r="2" fill="#dc3545"/>
+          <circle class="ic-err-circle" cx="26" cy="26" r="23" stroke-width="3"/>
+          <line class="ic-err-mark" x1="26" y1="15" x2="26" y2="30" stroke-width="3.5" stroke-linecap="round"/>
+          <circle class="ic-err-dot" cx="26" cy="37" r="2"/>
         </svg>
         <div class="error-msg">
           המכשיר לא מחובר כראוי, יש לבדוק את החיבור, <strong>להפעיל מכשיר בעל צריכת חשמל גבוהה</strong> ולנסות שוב.
         </div>
         <button type="button" class="btn btn-retry" onclick="startCheck()">נסה שוב</button>
         <div style="text-align: center; margin-top: 12px;">
-          <a href="javascript:void(0)" onclick="skipToManual()" style="color: #6c757d; font-size: 13px; text-decoration: underline;">דילוג על בדיקת החיבור (לא מומלץ)</a>
+          <a href="javascript:void(0)" onclick="skipToManual()" class="link-muted">דילוג על בדיקת החיבור (לא מומלץ)</a>
         </div>
       </div>
     </div>
@@ -211,35 +290,40 @@ const char config_html[] PROGMEM = R"rawliteral(
       <div class="badge-box"><span class="badge badge-success">שלב 2: הזנת פרטים</span></div>
       <form action="/save" method="POST">
         <label>שם רשת Wi-Fi:</label>
-        <input type="text" name="ssid" required maxlength="32" placeholder="SSID" value="%SSID%">
-        
+        <input type="text" name="ssid" required maxlength="32" placeholder="SSID" value="%SSID%" dir="ltr">
+
         <label>סיסמת Wi-Fi:</label>
-        <input type="password" id="passField" name="pass" minlength="8" maxlength="63" placeholder="Password" value="%PASS%">
-        <div style="margin-top:-6px; margin-bottom:12px; font-size:13px; text-align:right;">
-          <label style="display:inline; font-weight:normal; cursor:pointer;">
-            <input type="checkbox" onclick="var p=document.getElementById('passField'); p.type = (p.type==='password'?'text':'password');" style="width:auto; margin:0 4px 0 0; vertical-align:middle;"> הצג סיסמה
+        <input type="password" id="passField" name="pass" minlength="8" maxlength="63" placeholder="Password" value="%PASS%" dir="ltr">
+        <div style="margin-top:8px; margin-bottom:4px; font-size:13px; text-align:right;">
+          <label style="display:inline-flex; align-items:center; gap:6px; margin-top:0; font-weight:normal; color:var(--text-muted); cursor:pointer;">
+            <input type="checkbox" onclick="var p=document.getElementById('passField'); p.type = (p.type==='password'?'text':'password');" style="width:auto; margin:0; vertical-align:middle;"> הצג סיסמה
           </label>
         </div>
-        
+
         <label>קבוע פולסים (Imp/kWh):</label>
         <input type="number" name="imp" value="%IMP%" min="1" max="30000" required>
-        
+
         <label>קריאת מונה התחלתית (kWh):</label>
         <input type="number" step="0.01" name="start_kwh" value="%START_KWH%" min="0" required>
-        
+
         <label>זמן סינון רעשים (ms):</label>
         <input type="number" id="debounceField" name="debounce" value="%DEBOUNCE%" min="10" max="2000" required readonly>
         <span class="field-hint" id="debounceHint">✓ נקבע אוטומטית לפי אורך הפולס שנמדד</span>
 
         <label>שם המונה (לדוגמה: דירה 1):</label>
         <input type="text" name="meter_name" required maxlength="50" placeholder="הזן את שם המונה" value="%METER_NAME%">
-        
+
         <label>כתובת אימייל (לחיבור המערכת):</label>
-        <input type="email" name="customer_email" required maxlength="100" placeholder="your@email.com" value="%EMAIL%">      
-        
+        <input type="email" name="customer_email" required maxlength="100" placeholder="your@email.com" value="%EMAIL%" dir="ltr">
+
         <input type="submit" value="שמור והתחל">
       </form>
     </div>
+    <div class="footer-note">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>אותה כתובת מייל תשמש לכניסה לאתר SmartEC</span>
+    </div>
+  </div>
   </div>
 
   <script>
@@ -571,22 +655,29 @@ void handleSave()
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ההגדרות נשמרו</title>
   <style>
+    :root { --bg:#f8fafc; --surface:#ffffff; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --accent:#059669; --accent-soft:#ecfdf5; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#0b1120; --surface:#111827; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; --accent-soft:rgba(16,185,129,0.14); } }
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 15px; color: #212529; }
-    .card { background: white; padding: 30px 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); width: 100%; max-width: 340px; text-align: center; }
-    .icon-svg { width: 56px; height: 56px; margin: 0 auto 15px auto; display: block; }
-    h2 { margin: 0 0 10px 0; color: #198754; font-size: 20px; }
-    p { margin: 0; color: #6c757d; font-size: 14px; line-height: 1.5; }
+    html, body { background: var(--bg); }
+    body { font-family: "Heebo", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; color: var(--text); -webkit-font-smoothing: antialiased; }
+    .card { background: var(--surface); border: 1px solid var(--border); padding: 32px 24px; border-radius: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); width: 100%; max-width: 400px; text-align: center; }
+    .icon-svg { width: 56px; height: 56px; margin: 0 auto 16px auto; display: block; }
+    .ic-ok-circle { fill: var(--accent-soft); stroke: var(--accent); }
+    .ic-ok-mark { stroke: var(--accent); }
+    h2 { margin: 0 0 8px 0; color: var(--accent); font-size: 20px; font-weight: 800; letter-spacing: -0.015em; }
+    p { margin: 0; color: var(--text-muted); font-size: 14px; line-height: 1.6; }
+    .brand { margin-top: 20px; font-size: 12px; font-weight: 800; color: var(--text-muted); letter-spacing: -0.01em; }
   </style>
 </head>
 <body>
   <div class="card">
     <svg class="icon-svg" viewBox="0 0 52 52">
-      <circle cx="26" cy="26" r="23" stroke="#198754" stroke-width="3" fill="#e8f5e9"/>
-      <path d="M14 27 l8 8 l16 -16" stroke="#198754" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle class="ic-ok-circle" cx="26" cy="26" r="23" stroke-width="3"/>
+      <path class="ic-ok-mark" d="M14 27 l8 8 l16 -16" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>
     <h2>הנתונים נשמרו בהצלחה!</h2>
     <p>המכשיר מאתחל ומתחבר לרשת...</p>
+    <div class="brand">SmartEC</div>
   </div>
 </body>
 </html>
@@ -772,7 +863,7 @@ bool loadConfiguration(String &ssid, String &pass)
   pulse_count = prefs.getULong("pulses", 0);
   prefs.end();
 
-  last_hourly_pulse_count = pulse_count;
+  /* [LEGACY_BATCH_MODE] last_hourly_pulse_count = pulse_count; */
   return true;
 }
 
@@ -820,6 +911,7 @@ float readBatteryVoltage()
   return bat_voltage;
 }
 
+/* [LEGACY_BATCH_MODE] - סנכרון NTP (לא נדרש כעת; שרת ThingsBoard מבצע החתמת זמן אוטומטית)
 // ============================================================
 // סנכרון שעון רשת (NTP) לצורך חותמות זמן מדויקות ב-ThingsBoard
 // ============================================================
@@ -843,6 +935,7 @@ void syncNtpTime()
     Serial.println(" NTP timeout, continuing with current RTC time.");
   }
 }
+*/
 
 // ============================================================
 // פונקציות עזר לפענוח שמות שגיאות ומצבי מערכת ללוג
@@ -1005,6 +1098,7 @@ const char *getMqttStateName(int state)
   }
 }
 
+/* [LEGACY_BATCH_MODE] - הלוגיקה הקודמת (אגירת רשומות שעתיות ב-RTC ושידור מרוכז כל 12 שעות עם NTP):
 // ============================================================
 // דגימה שעתית, אגירת נתונים ב-RTC ושידור מרוכז ל-ThingsBoard (פעם ב-12 שעות או שידור ידני)
 // ============================================================
@@ -1294,6 +1388,230 @@ void sendHourlyData(bool is_manual = false)
     wl_status_t st = WiFi.status();
     Serial.printf("[WIFI ERROR] Connection failed! Final Status: %d (%s). Records retained in RTC buffer.\n",
                   st, getWiFiStatusName(st));
+  }
+
+  WiFi.removeEvent(txDisconnectEventId);
+  espClient.stop();
+  delay(50);
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_OFF);
+}
+*/
+
+// ============================================================
+// לוגיקה פשוטה: שמירת פולסים לפלאש כל שעה + שידור יומי (פעם ב-24 שעות) או ידני
+// משדר: total_kwh, battery_voltage ודגל power_loss_detected (ללא NTP - שרת TB חותם זמן)
+// ============================================================
+void sendDailyOrManualData(bool is_manual = false)
+{
+  uint32_t saved_pulses = pulse_count;
+  uint32_t now_sec = getRtcSeconds();
+
+  // 1. שמירת מונה הפולסים לפלאש (תמיד בשמירה השעתית, וגם בשידור ידני כדי לא לאבד פולסים)
+  prefs.begin("power_meter", false);
+  prefs.putULong("pulses", saved_pulses);
+  prefs.end();
+
+  if (!is_manual)
+  {
+    last_sync_epoch_sec = now_sec;
+    hourly_save_count++;
+    Serial.printf("[FLASH] Saved pulse count: %lu | Hourly cycle: %u/%u\n",
+                  (unsigned long)saved_pulses, hourly_save_count, (unsigned int)DAILY_TX_HOURS_TARGET);
+
+    // אם טרם חלפו 24 שעות - חוזרים לשינה עמוקה מיד מבלי להפעיל Wi-Fi כלל!
+    if (hourly_save_count < DAILY_TX_HOURS_TARGET)
+    {
+      Serial.printf("[SAMPLE] Cycle %u/%u saved to Flash. Sleeping without WiFi!\n",
+                    hourly_save_count, (unsigned int)DAILY_TX_HOURS_TARGET);
+      return;
+    }
+  }
+  else
+  {
+    Serial.printf("\n[MANUAL] Manual/Boot transmission triggered (Pulses: %lu saved). 24h counter preserved (%u/%u)!\n",
+                  (unsigned long)saved_pulses, hourly_save_count, (unsigned int)DAILY_TX_HOURS_TARGET);
+  }
+
+  // 2. דגימת מתח סוללה במצב מנוחה (לפני הפעלת מודם ה-Wi-Fi)
+  current_battery_voltage = readBatteryVoltage();
+  last_battery_voltage = current_battery_voltage;
+  Serial.printf("[BATT-IDLE] Battery voltage (idle, WiFi OFF): %.2f V\n", current_battery_voltage);
+
+  // 3. הכנת חיבור Wi-Fi ושידור ל-ThingsBoard
+  Serial.println("\n[ThingsBoard] Initiating WiFi transmission...");
+
+  String ssid, pass, tb_token;
+  prefs.begin("power_meter", true);
+  ssid = prefs.getString("ssid", "");
+  pass = prefs.getString("pass", "");
+  tb_token = prefs.getString("tb_token", "");
+  prefs.end();
+
+  // האזנה לאירועי התנתקות WiFi לזיהוי קוד הניתוק החומרתי המדויק
+  WiFiEventId_t txDisconnectEventId = WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info)
+                                                   {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+    {
+      uint8_t r = info.wifi_sta_disconnected.reason;
+      Serial.printf("\n[WIFI EVENT] Disconnect Reason %d: %s\n", r, getWifiDisconnectReasonName(r));
+    } });
+
+  delay(150); // השהיית התייצבות מתח ביציאה משינה
+  WiFi.mode(WIFI_STA);
+  delay(100);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(C3_WIFI_TX_POWER);
+  delay(50);
+
+  // דגימת מתח סוללה תחת עומס רדיו (RF Load Sag)
+  float batt_under_load = readBatteryVoltage();
+  Serial.printf("[BATT-LOAD] Battery voltage with WiFi Modem ON: %.2f V (Sag: %+.2f V)\n",
+                batt_under_load, batt_under_load - current_battery_voltage);
+
+  Serial.printf("[WIFI] Connecting to SSID: '%s'...", ssid.c_str());
+  WiFi.begin(ssid.c_str(), pass.c_str());
+
+  uint32_t start_time = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start_time < 15000)
+  {
+    delay(100);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  // ניסיון WiFi שני מיידי אם הראשון נכשל
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    Serial.printf("[WIFI] First attempt failed (Status: %s). Retrying in 500ms...\n", getWiFiStatusName(WiFi.status()));
+    WiFi.disconnect(true);
+    delay(500);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    start_time = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start_time < 10000)
+    {
+      delay(100);
+      Serial.print(".");
+    }
+    Serial.println();
+  }
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    Serial.printf("[WIFI SUCCESS] Connected in %lu ms! IP: %s | GW: %s | DNS: %s | Ch: %d | RSSI: %d dBm\n",
+                  millis() - start_time,
+                  WiFi.localIP().toString().c_str(),
+                  WiFi.gatewayIP().toString().c_str(),
+                  WiFi.dnsIP().toString().c_str(),
+                  WiFi.channel(),
+                  WiFi.RSSI());
+
+    espClient.setInsecure();
+    mqttClient.setServer(mqtt_server, 8883);
+
+    String active_token = (tb_token != "") ? tb_token : getMacAddress();
+    if (tb_token != "")
+    {
+      Serial.printf("[MQTT] Connecting to %s:8883 with Token: %s...%s (Len: %d)\n",
+                    mqtt_server,
+                    active_token.substring(0, 4).c_str(),
+                    active_token.substring(active_token.length() > 4 ? active_token.length() - 4 : 0).c_str(),
+                    active_token.length());
+    }
+    else
+    {
+      Serial.printf("[MQTT WARNING] 'tb_token' is EMPTY in NVS! Falling back to MAC Address: %s\n", active_token.c_str());
+    }
+
+    bool mqtt_connected = mqttClient.connect("SmartMeter_ESP32", active_token.c_str(), NULL);
+
+    // ניסיון MQTT שני מיידי אם הראשון נכשל
+    if (!mqtt_connected)
+    {
+      int rc = mqttClient.state();
+      Serial.printf("[MQTT ERROR] First attempt failed! rc = %d (%s). Retrying in 1s...\n",
+                    rc, getMqttStateName(rc));
+      espClient.stop();
+      delay(1000);
+      espClient.setInsecure();
+      mqtt_connected = mqttClient.connect("SmartMeter_ESP32", active_token.c_str(), NULL);
+      if (!mqtt_connected)
+      {
+        rc = mqttClient.state();
+        Serial.printf("[MQTT ERROR] Retry failed! rc = %d (%s).\n", rc, getMqttStateName(rc));
+      }
+    }
+
+    if (mqtt_connected)
+    {
+      // קריאת המונה העדכנית ביותר (כולל פולסים שאולי נקלטו תוך כדי ההתחברות ל-WiFi)
+      uint32_t latest_pulses = pulse_count;
+      if (latest_pulses != saved_pulses)
+      {
+        prefs.begin("power_meter", false);
+        prefs.putULong("pulses", latest_pulses);
+        prefs.end();
+      }
+      float total_kwh = initial_kwh_rtc + ((float)latest_pulses / (float)pulses_per_kwh_rtc);
+
+      // בניית JSON פשוט ללא חותמת זמן (ThingsBoard מוסיף חותמת זמן אוטומטית בקבלה)
+      String payload = "{";
+      payload += "\"total_kwh\":" + String(total_kwh, 3);
+      payload += ",\"battery_voltage\":" + String(current_battery_voltage, 2);
+      if (pending_power_loss_alert)
+      {
+        payload += ",\"alert\":\"power_loss_detected\"";
+      }
+      payload += "}";
+
+      Serial.printf("[PAYLOAD] Generated JSON (%d bytes): %s\n", payload.length(), payload.c_str());
+
+      bool pub_ok = mqttClient.publish("v1/devices/me/telemetry", payload.c_str());
+      uint32_t flush_time = millis();
+      while (millis() - flush_time < 500)
+      {
+        mqttClient.loop();
+        delay(10);
+      }
+
+      if (pub_ok)
+      {
+        Serial.printf("[ThingsBoard] TX SUCCESS! Total kWh: %.3f | Batt: %.2fV\n",
+                      total_kwh, current_battery_voltage);
+
+        // איפוס דגל נפילת המתח מתבצע רק לאחר אישור שידור מוצלח
+        if (pending_power_loss_alert)
+        {
+          pending_power_loss_alert = false;
+        }
+
+        // איפוס מונה ה-24 שעות מתבצע אך ורק בשידור יומי מתוזמן (לחיצה ידנית לא מאפסת!)
+        if (!is_manual)
+        {
+          hourly_save_count = 0;
+          Serial.println("[SAMPLE] Daily TX complete. 24h counter reset to 0.");
+        }
+      }
+      else
+      {
+        int rc = mqttClient.state();
+        Serial.printf("[ThingsBoard ERROR] Publish failed! rc = %d (%s)\n", rc, getMqttStateName(rc));
+      }
+
+      mqttClient.disconnect();
+      delay(50);
+    }
+    else
+    {
+      int rc = mqttClient.state();
+      Serial.printf("[ThingsBoard ERROR] Connection failed! rc = %d (%s).\n", rc, getMqttStateName(rc));
+    }
+  }
+  else
+  {
+    wl_status_t st = WiFi.status();
+    Serial.printf("[WIFI ERROR] Connection failed! Final Status: %d (%s).\n", st, getWiFiStatusName(st));
   }
 
   WiFi.removeEvent(txDisconnectEventId);
@@ -1664,8 +1982,12 @@ void setup()
                   wakeup_reason, reset_reason, getResetReasonName(reset_reason));
     Serial.printf("[SYSTEM DIAG] Free Heap: %u bytes | Max Alloc Block: %u bytes\n",
                   (unsigned int)ESP.getFreeHeap(), (unsigned int)ESP.getMaxAllocHeap());
+    /* [LEGACY_BATCH_MODE]
     Serial.printf("[SYSTEM DIAG] Batches in RTC: %d/%d | Total Pulses: %lu\n",
                   rtc_records_count, (int)BATCH_TX_RECORDS_TARGET, (unsigned long)pulse_count);
+    */
+    Serial.printf("[SYSTEM DIAG] Daily TX Cycle: %u/%u hours | Total Pulses: %lu\n",
+                  hourly_save_count, (unsigned int)DAILY_TX_HOURS_TARGET, (unsigned long)pulse_count);
     Serial.println("========================================================");
   }
 
@@ -1714,7 +2036,8 @@ void setup()
       prefs.begin("power_meter", false);
       prefs.clear(); // מחיקה מוחלטת כולל הטוקן
       prefs.end();
-      rtc_records_count = 0; // איפוס באפר הרשומות המרוכז ב-RTC
+      /* [LEGACY_BATCH_MODE] rtc_records_count = 0; // איפוס באפר הרשומות המרוכז ב-RTC */
+      hourly_save_count = 0; // איפוס מונה השעות לשידור יומי
 
       // הבהוב מהיר בלד לאישור המחיקה המלאה (Active LOW: LOW=דולק, HIGH=כבוי)
       for (int i = 0; i < 8; i++)
@@ -1773,6 +2096,9 @@ void setup()
       bool need_attr_sync = prefs.getBool("need_attr_sync", false);
       prefs.end();
 
+      // האם העלייה היא בעקבות הגדרה ראשונית / עדכון מהפורטל (ולא הפסקת חשמל אמיתית)
+      bool is_intentional_setup = (!is_provisioned || need_attr_sync);
+
       if (!is_provisioned)
       {
         // מכשיר שעבר לחיצה ארוכה (או חדש לגמרי) - דורש הקצאה מלאה מול השרת
@@ -1815,14 +2141,22 @@ void setup()
       }
 
       Serial.println("[BOOT] Startup sequence complete. Starting normal operation.");
-      pending_power_loss_alert = true;
+      pending_power_loss_alert = !is_intentional_setup;
+      if (is_intentional_setup)
+      {
+        Serial.println("[BOOT] Intentional setup/update reboot — suppressing power_loss_detected alert.");
+      }
       last_sync_epoch_sec = getRtcSeconds();
+      /* [LEGACY_BATCH_MODE]
       if (last_successful_tx_epoch_sec == 0)
       {
         last_successful_tx_epoch_sec = last_sync_epoch_sec;
       }
       enablePulseInterrupt();
       sendHourlyData(true); // שידור נתונים ראשוני וסנכרון זמן רשת
+      */
+      enablePulseInterrupt();
+      sendDailyOrManualData(true); // שידור ראשוני בעלייה (ללא איפוס ספירת 24 שעות)
     }
   }
 
@@ -1836,7 +2170,8 @@ void setup()
     {
       Serial.println("\n[SYSTEM] Woke up by Manual TX Button (GPIO 5)!");
       enablePulseInterrupt(); // דריכת הפסיקה מיד כדי לתפוס פולסים של המונה בזמן השידור
-      sendHourlyData(true);   // שידור ידני מרוכז מיידי ללא שיבוש המחזור השעתי
+      /* [LEGACY_BATCH_MODE] sendHourlyData(true); // שידור ידני מרוכז מיידי ללא שיבוש המחזור השעתי */
+      sendDailyOrManualData(true); // שידור ידני מיידי ללא איפוס מונה ה-24 שעות
     }
     else
     {
@@ -1868,7 +2203,8 @@ void setup()
       if (now_sec >= last_sync_epoch_sec && (now_sec - last_sync_epoch_sec >= TIME_TO_SLEEP_SEC))
       {
         Serial.begin(115200);
-        sendHourlyData();
+        /* [LEGACY_BATCH_MODE] sendHourlyData(); */
+        sendDailyOrManualData(false);
         prepareDeepSleep(true);
       }
       else
@@ -1884,7 +2220,8 @@ void setup()
   {
     Serial.println("\n[TIMER] Hourly wakeup triggered.");
     enablePulseInterrupt();
-    sendHourlyData();
+    /* [LEGACY_BATCH_MODE] sendHourlyData(); */
+    sendDailyOrManualData(false);
   }
 
   // חזרה מידית לשינה עמוקה (עבור הדלקה, כפתור ידני או טיימר)

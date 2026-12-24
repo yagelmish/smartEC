@@ -3,11 +3,11 @@
 ![PlatformIO](https://img.shields.io/badge/PlatformIO-ESP32--C3-orange?logo=platformio)
 ![Framework](https://img.shields.io/badge/Framework-Arduino-00979D?logo=arduino)
 ![Protocol](https://img.shields.io/badge/Protocol-MQTTS%20%7C%20ThingsBoard-blue)
-![Power](https://img.shields.io/badge/Mode-Deep%20Sleep%20%2B%20Batch%20TX-success)
+![Power](https://img.shields.io/badge/Mode-Deep%20Sleep%20%2B%20Daily%20TX-success)
 
 An ultra-low-power IoT smart electricity meter firmware built on the **ESP32-C3 SuperMini** for monitoring power consumption from pulse-output electricity meters (S0 / optical sensor) and securely transmitting telemetry to **ThingsBoard** over **MQTTS**.
 
-Designed for long-term battery operation, SmartEC combines hardware interrupt pulse counting in Deep Sleep, a 48-hour RTC ring buffer with 12-hour batch uploads, an interactive Hebrew Captive Portal with automatic pulse-width calibration, and a dedicated passive UART diagnostic logger for field troubleshooting without a PC.
+Designed for long-term battery operation, SmartEC combines hardware interrupt pulse counting in Deep Sleep, hourly NVS Flash persistence, daily `total_kwh` and battery telemetry uploads (with server-side timestamping on ThingsBoard), an interactive Hebrew Captive Portal with automatic pulse-width calibration, and a dedicated passive UART diagnostic logger for field troubleshooting without a PC.
 
 ---
 
@@ -16,19 +16,19 @@ Designed for long-term battery operation, SmartEC combines hardware interrupt pu
 ### 🔌 Main Meter Controller (`main_c3.cpp`)
 - **Ultra-Low-Power Pulse Counting (Deep Sleep):**
   - Wakes briefly on each physical meter pulse (`GPIO 4`) without initializing the Wi-Fi modem, ADC, or Serial interface, then immediately returns to Deep Sleep.
-  - Preserves pulse counts and runtime state across sleep cycles in `RTC_DATA_ATTR` memory, with periodic NVS Flash backups (`Preferences`).
-- **Hourly Sampling & Batch Transmission:**
-  - Samples hourly (`TIME_TO_SLEEP_SEC = 3600`) without enabling Wi-Fi, recording cumulative consumption (`total_kwh`), average hourly power (`avg_power_watts`), and battery voltage (`battery_voltage`).
-  - Buffers up to **48 hours** (`MAX_HOURLY_RECORDS = 48`) in RTC memory and transmits in a single batch every **12 hours** (`BATCH_TX_INTERVAL_SEC`) to maximize battery life.
-  - Synchronizes network time via **NTP** (`pool.ntp.org`, `time.google.com`) and retroactively normalizes timestamps for records captured prior to initial NTP sync.
+  - Preserves pulse counts and runtime state across sleep cycles in `RTC_DATA_ATTR` memory, with hourly NVS Flash backups (`Preferences`).
+- **Hourly Flash Backup & Daily Telemetry Transmission:**
+  - Wakes every hour (`TIME_TO_SLEEP_SEC = 3600`) to safely persist `pulse_count` to Flash and increment the daily hour counter (`hourly_save_count`) without enabling Wi-Fi.
+  - Once every **24 hours** (`DAILY_TX_INTERVAL_SEC`), wakes the Wi-Fi radio and transmits `total_kwh`, `battery_voltage`, and (when recovering from power loss) `"alert": "power_loss_detected"` to ThingsBoard, which assigns the timestamp server-side without requiring NTP.
+  - Legacy 12-hour batch-record logic (`[LEGACY_BATCH_MODE]`) is preserved in comments inside `src/main_c3.cpp` with step-by-step restoration instructions.
 - **Built-in Captive Portal & Auto Pulse Calibration:**
   - Starts an independent Wi-Fi Access Point (`SmartMeter-Setup`) with automatic DNS Captive Portal redirection on Android and iOS.
   - **Step 1 — Connection Check & Pulse-Width Measurement:** Measures incoming physical pulse widths over a 2-minute test window and automatically calculates optimal debounce filtering (`Debounce = pulse_width + 30ms`).
   - **Step 2 — Configuration Form:** Configures 2.4GHz Wi-Fi credentials, meter pulse constant (`Imp/kWh`), initial meter reading (`kWh`), meter label, and customer email.
 - **Secure ThingsBoard Integration (MQTTS + Auto-Provisioning):**
   - Performs automated device provisioning on port `8883` (`/provision/request` & `/provision/response`) to obtain and persist a unique device access token (`tb_token` in NVS).
-  - Publishes client attributes (`email`, `label`, `last_month_read`) and batch telemetry arrays (`v1/devices/me/telemetry`).
-  - Reports cold-boot/power-loss recovery alerts (`"alert": "power_loss_detected"`) and supports instant manual uploads via a dedicated button.
+  - Publishes client attributes (`email`, `label`, `last_month_read`) and telemetry (`v1/devices/me/telemetry`).
+  - Reports cold-boot/power-loss recovery alerts (`"alert": "power_loss_detected"`) and supports instant manual uploads via a dedicated button (`GPIO 5`) without resetting the 24-hour schedule.
 - **Battery Voltage Monitoring:**
   - Samples battery voltage via a `1MΩ + 1MΩ` voltage divider on `GPIO 0` (`ADC1_CH0`, 16-sample averaging) both at idle and under Wi-Fi RF load (`RF Load Sag`).
 - **ESP32-C3 SuperMini Stability Optimizations:**
@@ -50,8 +50,8 @@ flowchart LR
     Meter["Electricity Meter (S0 / Optical Pulse)"] -->|GPIO 4 - Falling Edge| MCU["ESP32-C3 SuperMini (Meter)"]
     Bat["Battery + 1MΩ/1MΩ Divider"] -->|GPIO 0 - ADC1| MCU
     Btn["Manual TX Button (GPIO 5)"] --> MCU
-    MCU -->|Deep Sleep + 48h RTC Buffer| MCU
-    MCU -->|Batch MQTTS :8883 / TLS| TB["ThingsBoard Cloud"]
+    MCU -->|Deep Sleep + Hourly Flash Save| MCU
+    MCU -->|Daily MQTTS :8883 / TLS| TB["ThingsBoard Cloud"]
     MCU -.->|UART TX GPIO 21| Logger["ESP32-C3 Logger (GPIO 7 RX)"]
     Logger -->|LittleFS + On-Demand Wi-Fi AP| Phone["Mobile Browser / USB Serial"]
 ```
@@ -65,7 +65,7 @@ flowchart LR
 | Function | GPIO | Notes |
 |---|---|---|
 | Meter Pulse Input (`PULSE_PIN`) | `GPIO 4` | `INPUT_PULLUP`, `FALLING` edge interrupt & Deep Sleep wakeup |
-| Manual TX Button (`MANUAL_TX_PIN`) | `GPIO 5` | `INPUT_PULLUP`, wakes from sleep and triggers immediate batch upload |
+| Manual TX Button (`MANUAL_TX_PIN`) | `GPIO 5` | `INPUT_PULLUP`, wakes from sleep and triggers immediate upload (preserves 24h counter) |
 | Battery Voltage ADC (`BATTERY_ADC_PIN`) | `GPIO 0` | `ADC1_CH0` via `1MΩ + 1MΩ` voltage divider (ratio `2.0`) |
 | Setup / Factory Reset (`RESET_BUTTON`) | `GPIO 9` | Built-in `BOOT` button: short press (`<3s`) opens Setup Portal, long press (`≥3s`) performs Factory Reset |
 | Status LED (`LED_PIN`) | `GPIO 8` | Built-in SuperMini LED (`Active LOW`), held OFF during Deep Sleep |
@@ -89,6 +89,9 @@ smartEC/
 ├── src/
 │   ├── main_c3.cpp                 # Main electricity meter firmware for ESP32-C3 SuperMini
 │   └── logger_c3.cpp               # Passive UART diagnostic logger / sniffer firmware
+├── hardware/                       # Custom PCB design, schematics, BOM & Gerber files
+│   ├── README.md                   # Hardware revisions index
+│   └── v1.0/                       # Rev v1.0: SCT-013-000 CT energy harvester + ESP32-C3 carrier PCB
 ├── backup/
 │   └── main_esp32_wroom_backup.cpp # Legacy firmware backup for ESP32-WROOM
 ├── include/
@@ -96,6 +99,8 @@ smartEC/
 ├── lib/
 └── test/
 ```
+
+> 🔧 **Custom Hardware & PCB Fabrication:** Full schematics, PCB photos, Bill of Materials (`BOM.csv`), EasyEDA source files, and production Gerbers are documented in [`hardware/v1.0/README.md`](hardware/v1.0/README.md).
 
 ---
 
@@ -117,10 +122,10 @@ Edit `include/secrets.h` with your details:
 - `SECRET_PROVISION_KEY` / `SECRET_PROVISION_SECRET`: Your ThingsBoard auto-provisioning credentials.
 - `SECRET_METER_AP_PASS` / `SECRET_LOGGER_AP_PASS`: Local Wi-Fi Access Point passwords (minimum 8 characters).
 
-### 2. Configure Sampling & Batch Intervals
+### 2. Configure Sampling & Daily TX Intervals
 Before building, review the timing constants at the top of [`src/main_c3.cpp`](src/main_c3.cpp) as needed:
-- `TIME_TO_SLEEP_SEC`: Sampling interval (default: `3600ULL` — 1 hour; a `30ULL` test option is commented out).
-- `BATCH_TX_INTERVAL_SEC`: Batch upload interval (default: `12 * 3600ULL` — every 12 hours).
+- `TIME_TO_SLEEP_SEC`: Hourly Flash-save interval (default: `3600ULL` — 1 hour; a `30ULL` test option is commented out).
+- `DAILY_TX_INTERVAL_SEC`: Daily upload interval (default: `24 * 3600ULL` — every 24 hours; a `2 * 60ULL` test option is commented out).
 
 ### 3. Flash the Main Meter Controller
 The default PlatformIO environment is `esp32-c3-devkitm-1`:
@@ -157,6 +162,6 @@ pio device monitor -b 115200
 4. **Factory Reset:**
    - Hold the `BOOT` button (`GPIO 9`) for **3 seconds** — the LED blinks rapidly 8 times and all NVS credentials/tokens and buffered RTC records are wiped.
 5. **Manual Immediate Upload:**
-   - Press the button connected to `GPIO 5` to wake the meter and immediately transmit all buffered RTC records to ThingsBoard.
+   - Press the button connected to `GPIO 5` to wake the meter and immediately transmit `total_kwh` and `battery_voltage` to ThingsBoard without resetting the 24-hour scheduled counter.
 6. **Viewing Field Logs (with Logger attached):**
    - Press the `BOOT` button on the Logger board, connect to **`SmartEC-Logger-AP`** (using `SECRET_LOGGER_AP_PASS` from `include/secrets.h`), and open `http://192.168.4.1`.

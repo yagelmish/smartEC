@@ -1,0 +1,14 @@
+Designator,Quantity,Component,Value / Part Number,Package / Footprint,Description
+"U_ESP (U_ESP_L, U_ESP_R)",1,ESP32-C3 SuperMini + Female Headers,ESP32-C3 SuperMini,2x 1x8P 2.54mm Female Header,Main Wi-Fi/BLE MCU and pulse counter
+MOD_BQ,1,Energy Harvester Module,CJMCU-25570 (TI BQ25570),Daughterboard Pin Headers,Ultra-low-power MPPT boost charger & battery manager
+CT1 + J_CT1,1,Current Transformer + 3.5mm Breakout,SCT-013-000 (100A:50mA) + TRRS Breakout,HDR-M-2.54_1x4P,Non-invasive AC current transformer input (current output)
+"D1, D2, D3, D4",4,Schottky Diode,1N5817 (20V 1A),DO-41 THT,Low forward-voltage full-wave AC bridge rectifier
+"BR1, BR2",2,Bridge Rectifier,DB107,DB-4 THT,Series input overvoltage clamp stage
+LED1,1,Red Indicator LED,3mm Red LED,LED-DIP-3MM,Input power / clamp indicator LED
+C1,1,Electrolytic Capacitor,47uF (>=16V),Radial THT,Rectified CT input smoothing capacitor (VIN_DC)
+C2,1,Electrolytic Capacitor,220uF (10V-25V),Radial THT,Bulk reservoir capacitor for Wi-Fi TX current bursts (VBAT)
+C_FILT,1,Ceramic Capacitor,100nF,Radial THT 2.54mm,Meter pulse low-pass RC filter capacitor
+R_FILT,1,Resistor,2.2k Ohm (1/4W),Axial THT,Meter pulse low-pass RC filter series resistor (GPIO 4)
+"R1, R2",2,Matched Resistor Pair,"100k Ohm - 1M Ohm (1%, 1/4W)",Axial THT,1:1 battery voltage divider for ADC monitoring (GPIO 0)
+J_BAT,1,Battery Connector,JST-PH 2.0mm (B2B-PH-K-S) or 1x2P Header,2-Pin THT,Rechargeable battery / storage element connector
+J_PULSE,1,Pin Header,1x2P 2.54mm Pin Header,HDR-M-2.54_1x2P,Electricity meter pulse input (S0 / optical sensor)
