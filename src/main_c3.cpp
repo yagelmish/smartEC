@@ -57,6 +57,15 @@ PubSubClient mqttClient(espClient);
 // עוצמת שידור Wi-Fi מיוצבת למניעת נפילות מתח ברגולטור הזעיר של ESP32-C3 Super Mini
 #define C3_WIFI_TX_POWER WIFI_POWER_8_5dBm
 
+#ifndef SECRET_ADMIN_RESET_PASS
+#define SECRET_ADMIN_RESET_PASS "SmartEC@Admin"
+#endif
+
+#define DRD_WINDOW_MS 3000UL             // חלון 3 שניות (נורה דולקת קבוע) לזיהוי לחיצה כפולה על RST לכניסה לפורטל
+#define PORTAL_TIMEOUT_MS 300000UL       // הגנת סוללה: סגירה אוטומטית של הפורטל אחרי 5 דקות ללא פעילות (במונה מוגדר)
+#define WIFI_ERR_BLINK_LIMIT_MS 120000UL // הגנת סוללה: הגבלת הבהוב שגיאת Wi-Fi ל-2 דקות במכשיר שכבר הוקצה
+#define SMARTEC_DASHBOARD_URL "https://smartecdashboard.vercel.app/"
+
 // ==============================================================================
 // תיעוד מצב פעולה נוכחי + הוראות חזרה ללוגיקה המקורית ([LEGACY_BATCH_MODE])
 // ==============================================================================
@@ -64,6 +73,8 @@ PubSubClient mqttClient(espClient);
 //   - כל שעה (TIME_TO_SLEEP_SEC): שמירת pulse_count לזיכרון ה-Flash ללא הפעלת Wi-Fi.
 //   - כל 24 שעות (DAILY_TX_INTERVAL_SEC): שידור JSON פשוט ל-ThingsBoard הכולל:
 //     total_kwh, battery_voltage, ובמקרה של עלייה מנפילת מתח גם alert="power_loss_detected".
+//   - במקרה של כשל בשידור השעה ה-24: מתבצע ניסיון נוסף אחד בשעה ה-25; אם גם הוא נכשל,
+//     הבקר ממתין 23 שעות נוספות עד לשידור היומי הבא (למניעת פריקת סוללה בתקלות רשת ממושכות).
 //   - ללא אגירת רשומות HourlyRecord ב-RTC וללא סנכרון NTP (ThingsBoard חותם זמן בשרת).
 //   - לחיצה על כפתור שידור ידני (GPIO 5): משדרת מיד ללא איפוס מונה ה-24 שעות.
 //
@@ -81,6 +92,9 @@ PubSubClient mqttClient(espClient);
 // ==============================================================================
 // 1. הגדרת זמן שמירה לפלאש (השאר רק שורה אחת פעילה):
 // ==============================================================================
+// הערה להמשך: להגנה גם מפני ניתוק סוללה פיזי ממושך באמצע שעה, ניתן להוסיף בהתעוררות מפולס
+// שמירה ל-Flash כל N פולסים (למשל if (pulse_count % 20 == 0) prefs.putULong("pulses", pulse_count)).
+// לחיצה רגעית/שגויה על RST כבר מוגנת כעת באמצעות גיבוי RTC_NOINIT_ATTR ללא שחיקת Flash.
 #define TIME_TO_SLEEP_SEC 3600ULL // מצב רגיל - התעוררות ושמירה לפלאש כל שעה (3600 שניות)
 // #define TIME_TO_SLEEP_SEC 30ULL // מצב בדיקה - התעוררות ושמירה לפלאש כל חצי דקה (30 שניות)
 
@@ -123,7 +137,51 @@ RTC_DATA_ATTR bool pending_power_loss_alert = false;
 RTC_DATA_ATTR uint32_t last_sync_epoch_sec = 0; // חותמת זמן RTC של השמירה השעתית האחרונה
 RTC_DATA_ATTR uint32_t debounce_time_ms = 80;   // זמן סינון רעשים מותאם אישית (ברירת מחדל)
 RTC_DATA_ATTR float last_battery_voltage = 0.0f; // מתח סוללה אחרון שנמדד ונשמר בזיכרון RTC
-RTC_DATA_ATTR uint16_t hourly_save_count = 0;   // מונה מחזורים שעתיים מאז השידור היומי האחרון (0..24)
+RTC_DATA_ATTR uint16_t hourly_save_count = 0;   // מונה מחזורים שעתיים לשידור יומי (24 = שידור יומי, 25 = ניסיון חוזר יחיד)
+
+// ============================================================
+// גיבוי RTC_NOINIT_ATTR להגנה על פולסים בלחיצה שגויה על כפתור RST
+// (להבדיל מ-RTC_DATA_ATTR שמאופס ל-0 ע"י קוד האתחול בכל לחיצת RST, אזור NOINIT אינו מאופס)
+// ============================================================
+struct RtcPulseBackup
+{
+  uint32_t magic;
+  uint32_t pulses;
+  uint16_t hourly_count;
+  uint16_t reserved;
+  uint32_t checksum;
+};
+
+RTC_NOINIT_ATTR RtcPulseBackup rtc_backup;
+#define RTC_BACKUP_MAGIC 0x534D4543UL // "SMEC"
+
+static inline __attribute__((always_inline)) uint32_t calcRtcBackupChecksum(uint32_t pulses, uint16_t hourly_count)
+{
+  return RTC_BACKUP_MAGIC ^ (pulses * 2654435761UL) ^ ((uint32_t)hourly_count << 16) ^ 0xA5A55A5AUL;
+}
+
+static inline __attribute__((always_inline)) void updateRtcBackup()
+{
+  uint32_t p = pulse_count;
+  uint16_t h = hourly_save_count;
+  rtc_backup.magic = RTC_BACKUP_MAGIC;
+  rtc_backup.pulses = p;
+  rtc_backup.hourly_count = h;
+  rtc_backup.reserved = 0;
+  rtc_backup.checksum = calcRtcBackupChecksum(p, h);
+}
+
+static inline bool isRtcBackupValid()
+{
+  return (rtc_backup.magic == RTC_BACKUP_MAGIC) &&
+         (rtc_backup.checksum == calcRtcBackupChecksum(rtc_backup.pulses, rtc_backup.hourly_count));
+}
+
+static inline void clearRtcBackup()
+{
+  rtc_backup.magic = 0;
+  rtc_backup.checksum = 0;
+}
 
 /* [LEGACY_BATCH_MODE] - משתני RTC עבור אגירת רשומות ושידור מרוכז:
 RTC_DATA_ATTR uint32_t last_hourly_pulse_count = 0;
@@ -210,11 +268,18 @@ const char config_html[] PROGMEM = R"rawliteral(
     input[readonly] { background-color: var(--surface-muted); color: var(--text-muted); cursor: not-allowed; }
     input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
     .field-hint { font-size: 11px; color: var(--accent); font-weight: 600; margin-top: 4px; display: block; }
+    .field-note { font-size: 11px; color: var(--text-muted); font-weight: 500; margin-top: 4px; display: block; }
     input[type="submit"] { background: var(--accent); color: #ffffff; border: none; margin-top: 20px; font-weight: 600; cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
     input[type="submit"]:hover { background: var(--accent-hover); }
     input[type="submit"]:focus { box-shadow: 0 0 0 3px var(--ring); }
     .footer-note { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-top: 16px; }
     .footer-note svg { width: 14px; height: 14px; }
+    .admin-divider { border-top: 1px dashed var(--border); margin-top: 16px; padding-top: 12px; text-align: center; }
+    .admin-toggle { color: var(--text-muted); font-size: 11.5px; text-decoration: none; opacity: 0.85; cursor: pointer; }
+    .admin-toggle:hover { opacity: 1; text-decoration: underline; }
+    .admin-box { display: none; margin-top: 12px; padding: 14px; border-radius: 12px; background: var(--danger-soft); border: 1px solid var(--danger-border); text-align: right; }
+    .admin-warn { font-size: 12px; color: var(--danger-text); line-height: 1.5; margin-bottom: 10px; }
+    .admin-err { display: none; font-size: 12px; font-weight: 600; color: var(--danger-text); margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -303,8 +368,9 @@ const char config_html[] PROGMEM = R"rawliteral(
         <label>קבוע פולסים (Imp/kWh):</label>
         <input type="number" name="imp" value="%IMP%" min="1" max="30000" required>
 
-        <label>קריאת מונה התחלתית (kWh):</label>
-        <input type="number" step="0.01" name="start_kwh" value="%START_KWH%" min="0" required>
+        <label>קריאת מונה נוכחית (kWh):</label>
+        <input type="number" step="0.001" name="start_kwh" value="%START_KWH%" min="0" required>
+        <span class="field-note">יש לוודא מול ערך המונה הנוכחי</span>
 
         <label>זמן סינון רעשים (ms):</label>
         <input type="number" id="debounceField" name="debounce" value="%DEBOUNCE%" min="10" max="2000" required readonly>
@@ -323,11 +389,82 @@ const char config_html[] PROGMEM = R"rawliteral(
       <svg viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
       <span>אותה כתובת מייל תשמש לכניסה לאתר SmartEC</span>
     </div>
+
+    <!-- איפוס הגדרות יצרן - בלעדי מתוך הפורטל ומוגן בסיסמת מנהל למניעת איפוס ע"י לקוח והתנגשות MAC ב-ThingsBoard -->
+    <div class="admin-divider">
+      <a href="javascript:void(0)" class="admin-toggle" onclick="toggleAdminBox()">איפוס הגדרות יצרן (מנהל מערכת בלבד)</a>
+      <div id="adminResetBox" class="admin-box">
+        <div class="admin-warn">
+          <strong>אזהרה למנהל:</strong> איפוס מלא מוחק את הטוקן והנתונים מהבקר. במכשיר שכבר הוקצה ב-ThingsBoard יש להסיר את ההתקן מהשרת לפני הקצאה מחדש למניעת התנגשות MAC.
+        </div>
+        <label style="margin-top:0; color:var(--danger-text);">סיסמת מנהל:</label>
+        <input type="password" id="adminPassInput" placeholder="הזן סיסמת מנהל" dir="ltr" autocomplete="off">
+        <div id="adminErrMsg" class="admin-err"></div>
+        <button type="button" class="btn btn-retry" id="adminResetBtn" onclick="runAdminReset()" style="margin-top:12px; height:40px; font-size:13px;">מחק הכל ובצע איפוס יצרן</button>
+      </div>
+    </div>
   </div>
   </div>
 
   <script>
     var pollTimer = null;
+
+    function toggleAdminBox() {
+      var box = document.getElementById('adminResetBox');
+      var err = document.getElementById('adminErrMsg');
+      err.style.display = 'none';
+      box.style.display = (box.style.display === 'block') ? 'none' : 'block';
+    }
+
+    function runAdminReset() {
+      var passEl = document.getElementById('adminPassInput');
+      var errEl = document.getElementById('adminErrMsg');
+      var btnEl = document.getElementById('adminResetBtn');
+      var pass = passEl.value;
+
+      if (!pass) {
+        errEl.innerText = 'יש להזין סיסמת מנהל.';
+        errEl.style.display = 'block';
+        return;
+      }
+
+      if (!confirm('האם לבצע איפוס הגדרות יצרן מלא? כל נתוני המונה והטוקן יימחקו לצמיתות.')) {
+        return;
+      }
+
+      errEl.style.display = 'none';
+      btnEl.disabled = true;
+      btnEl.innerText = 'מאמת סיסמה...';
+
+      fetch('/factory-reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'admin_pass=' + encodeURIComponent(pass)
+      })
+        .then(function(r) { return r.json().then(function(d) { return { code: r.status, data: d }; }); })
+        .then(function(res) {
+          if (res.code === 200 && res.data.status === 'ok') {
+            document.querySelector('.card').innerHTML =
+              '<div style="text-align:center; padding:16px 4px;">' +
+              '<h2 style="color:var(--danger); margin-bottom:8px;">איפוס הגדרות יצרן מתבצע...</h2>' +
+              '<p style="font-size:14px; color:var(--text-muted); line-height:1.6; margin:0;">כל הזיכרון נמחק כעת והבקר מאתחל את עצמו מחדש.</p>' +
+              '</div>';
+          } else {
+            errEl.innerText = (res.data && res.data.message) ? res.data.message : 'סיסמת מנהל שגויה.';
+            errEl.style.display = 'block';
+            passEl.value = '';
+            btnEl.disabled = false;
+            btnEl.innerText = 'מחק הכל ובצע איפוס יצרן';
+          }
+        })
+        .catch(function() {
+          errEl.innerText = 'שגיאת תקשורת מול הבקר, נסה שוב.';
+          errEl.style.display = 'block';
+          btnEl.disabled = false;
+          btnEl.innerText = 'מחק הכל ובצע איפוס יצרן';
+        });
+    }
+
     function resetViews() {
       document.getElementById('loadingArea').style.display = 'none';
       document.getElementById('successArea').style.display = 'none';
@@ -361,7 +498,15 @@ const char config_html[] PROGMEM = R"rawliteral(
 
     function skipToManual() {
       if (pollTimer) clearInterval(pollTimer);
-      fetch('/stop-test', { method: 'POST' }).catch(function(){});
+      fetch('/stop-test', { method: 'POST' })
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          if (d && d.current_kwh) {
+            var kwhEl = document.querySelector('input[name="start_kwh"]');
+            if (kwhEl) kwhEl.value = d.current_kwh;
+          }
+        })
+        .catch(function(){});
 
       var db = document.getElementById('debounceField');
       db.removeAttribute('readonly');
@@ -390,6 +535,10 @@ const char config_html[] PROGMEM = R"rawliteral(
             
             document.getElementById('debounceField').value = data.debounce;
             document.getElementById('debounceHint').innerText = '✓ נקבע אוטומטית: ' + data.debounce + 'ms (אורך פולס ' + data.pulse_width + 'ms + 30ms)';
+            if (data.current_kwh) {
+              var kwhEl = document.querySelector('input[name="start_kwh"]');
+              if (kwhEl) kwhEl.value = data.current_kwh;
+            }
 
             setTimeout(function() {
               document.getElementById('step1').style.display = 'none';
@@ -451,6 +600,7 @@ void IRAM_ATTR onPulse()
   {
     last_isr_millis = now;
     pulse_count++;
+    updateRtcBackup();
   }
 }
 void enablePulseInterrupt()
@@ -488,12 +638,65 @@ volatile bool test_is_running = false;
 volatile uint32_t test_pulse_fall_time_us = 0;
 volatile uint32_t test_last_pulse_width_ms = 0;
 volatile bool test_pulse_received = false;
+volatile bool portal_counting_active = false; // האם להמשיך לספור פולסי צריכה בזמן שהפורטל פתוח (במכשיר שכבר הוגדר)
 
 uint32_t test_start_millis = 0;
 uint32_t pulse1_width_ms = 0;
 uint32_t pulse2_width_ms = 0;
 uint32_t measured_pulse_width = 0;
 uint32_t calculated_debounce = 0;
+uint32_t last_portal_activity_ms = 0;
+
+String getFormattedCurrentMeterKwh()
+{
+  prefs.begin("power_meter", true);
+  String cur_ssid = prefs.getString("ssid", "");
+  uint16_t cur_imp = prefs.getUShort("imp_kwh", 100);
+  float base_start_kwh = prefs.getFloat("start_kwh", 0.0f);
+  uint32_t saved_pulses = prefs.getULong("pulses", 0);
+  prefs.end();
+
+  float cur_meter_kwh = base_start_kwh;
+  if (cur_ssid.length() > 0 && cur_imp > 0)
+  {
+    uint32_t effective_pulses = (pulse_count > saved_pulses) ? pulse_count : saved_pulses;
+    cur_meter_kwh = base_start_kwh + ((float)effective_pulses / (float)cur_imp);
+  }
+
+  String kwh_str = String(cur_meter_kwh, 3);
+  if (kwh_str.endsWith("0"))
+  {
+    kwh_str.remove(kwh_str.length() - 1);
+  }
+  return kwh_str;
+}
+
+void executeFactoryReset()
+{
+  Serial.println("\n[SYSTEM] FULL FACTORY RESET TRIGGERED (Admin Web Portal)! Wiping ALL memory...");
+  disablePulseInterrupt();
+  prefs.begin("power_meter", false);
+  prefs.clear(); // מחיקה מוחלטת כולל הטוקן
+  prefs.end();
+
+  hourly_save_count = 0;
+  pulse_count = 0;
+  pending_power_loss_alert = false;
+  clearRtcBackup();
+
+  // הבהוב מהיר בלד לאישור המחיקה המלאה (Active LOW: LOW=דולק, HIGH=כבוי)
+  for (int i = 0; i < 8; i++)
+  {
+    digitalWrite(LED_PIN, LOW);
+    delay(80);
+    digitalWrite(LED_PIN, HIGH);
+    delay(80);
+  }
+
+  Serial.println("[SYSTEM] All memory wiped. Restarting to provision as new...\n");
+  delay(400);
+  ESP.restart();
+}
 
 void IRAM_ATTR onTestPulseChange()
 {
@@ -515,6 +718,11 @@ void IRAM_ATTR onTestPulseChange()
       // סינון רעשים קיצוניים (פולס של מונה חשמל לרוב בין 15ms ל-2000ms)
       if (diff_ms >= 15 && diff_ms <= 2000)
       {
+        if (portal_counting_active)
+        {
+          pulse_count++;
+          updateRtcBackup();
+        }
         if (!test_pulse_received)
         {
           test_last_pulse_width_ms = diff_ms;
@@ -527,6 +735,7 @@ void IRAM_ATTR onTestPulseChange()
 
 void handleStartTest()
 {
+  last_portal_activity_ms = millis();
   Serial.println("\n[TEST] User initiated pulse check & measurement...");
   test_pulse_fall_time_us = 0;
   test_last_pulse_width_ms = 0;
@@ -539,24 +748,32 @@ void handleStartTest()
   test_state = PULSE_TEST_RUNNING;
   test_is_running = true;
 
+  disablePulseInterrupt();
   attachInterrupt(digitalPinToInterrupt(PULSE_PIN), onTestPulseChange, CHANGE);
   server.send(200, "application/json", "{\"status\":\"running\"}");
 }
 
 void handleTestStatus()
 {
+  last_portal_activity_ms = millis();
   // בדיקת פסק זמן של 120 שניות (2 דקות)
   if (test_is_running && (millis() - test_start_millis >= 120000))
   {
     test_state = PULSE_TEST_FAILED;
     test_is_running = false;
     detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
+    if (portal_counting_active)
+    {
+      enablePulseInterrupt();
+    }
     Serial.println("[TEST] Status check: Test timed out after 2 minutes (120 seconds).");
   }
 
   if (test_state == PULSE_TEST_SUCCESS)
   {
-    String json = "{\"status\":\"success\",\"pulse_width\":" + String(measured_pulse_width) + ",\"debounce\":" + String(calculated_debounce) + "}";
+    String json = "{\"status\":\"success\",\"pulse_width\":" + String(measured_pulse_width) +
+                  ",\"debounce\":" + String(calculated_debounce) +
+                  ",\"current_kwh\":\"" + getFormattedCurrentMeterKwh() + "\"}";
     server.send(200, "application/json", json);
   }
   else if (test_state == PULSE_TEST_FAILED)
@@ -580,15 +797,41 @@ void handleTestStatus()
 
 void handleStopTest()
 {
+  last_portal_activity_ms = millis();
   test_is_running = false;
   test_state = PULSE_TEST_IDLE;
   detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
+  if (portal_counting_active)
+  {
+    enablePulseInterrupt();
+  }
   Serial.println("[TEST] Pulse measurement skipped/stopped by user.");
-  server.send(200, "application/json", "{\"status\":\"stopped\"}");
+  String json = "{\"status\":\"stopped\",\"current_kwh\":\"" + getFormattedCurrentMeterKwh() + "\"}";
+  server.send(200, "application/json", json);
+}
+
+void handleFactoryReset()
+{
+  last_portal_activity_ms = millis();
+  String admin_pass = server.arg("admin_pass");
+
+  if (admin_pass.length() == 0 || admin_pass != String(SECRET_ADMIN_RESET_PASS))
+  {
+    Serial.println("[SETUP] Rejected web factory reset attempt (invalid admin password).");
+    delay(600); // השהיה קצרה למניעת ניסיונות ניחוש מהירים
+    server.send(403, "application/json; charset=utf-8", "{\"status\":\"forbidden\",\"message\":\"סיסמת מנהל שגויה\"}");
+    return;
+  }
+
+  Serial.println("[SETUP] Admin password verified! Triggering factory reset...");
+  server.send(200, "application/json; charset=utf-8", "{\"status\":\"ok\"}");
+  delay(600); // מתן זמן לדפדפן לקבל את התשובה לפני ניתוק ה-AP
+  executeFactoryReset();
 }
 
 void handleSave()
 {
+  last_portal_activity_ms = millis();
   String ssid = server.arg("ssid");
   ssid.trim();
   if (ssid.length() > 32)
@@ -613,6 +856,7 @@ void handleSave()
   detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
   debounce_time_ms = (uint32_t)debounce;
   pulse_count = 0;
+  updateRtcBackup();
   enablePulseInterrupt();
   Serial.println("\n[SETUP] Pulse interrupt ARMED immediately! Counting pulses in background...");
 
@@ -645,7 +889,13 @@ void handleSave()
 
   prefs.putULong("pulses", 0);
   prefs.putBool("need_attr_sync", true);
+  prefs.putBool("drd_armed", false);
   prefs.end();
+
+  String safe_email = customer_email;
+  safe_email.replace("&", "&amp;");
+  safe_email.replace("<", "&lt;");
+  safe_email.replace(">", "&gt;");
 
   String html = R"rawliteral(
 <!DOCTYPE html>
@@ -653,20 +903,36 @@ void handleSave()
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ההגדרות נשמרו</title>
+  <title>ההגדרות נשמרו — SmartEC</title>
   <style>
-    :root { --bg:#f8fafc; --surface:#ffffff; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --accent:#059669; --accent-soft:#ecfdf5; }
-    @media (prefers-color-scheme: dark) { :root { --bg:#0b1120; --surface:#111827; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; --accent-soft:rgba(16,185,129,0.14); } }
+    :root { --bg:#f8fafc; --surface:#ffffff; --surface-muted:#f1f5f9; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --accent:#059669; --accent-hover:#047857; --accent-soft:#ecfdf5; --accent-border:#a7f3d0; --accent-text:#047857; --warn-soft:#fffbeb; --warn-border:#fde68a; --warn-title:#b45309; --warn-text:#92400e; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#0b1120; --surface:#111827; --surface-muted:#1e293b; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; --accent-soft:rgba(16,185,129,0.14); --accent-border:rgba(16,185,129,0.3); --accent-text:#6ee7b7; --warn-soft:rgba(245,158,11,0.12); --warn-border:rgba(245,158,11,0.32); --warn-title:#fbbf24; --warn-text:#fde68a; }
+    }
     * { box-sizing: border-box; }
     html, body { background: var(--bg); }
     body { font-family: "Heebo", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; color: var(--text); -webkit-font-smoothing: antialiased; }
-    .card { background: var(--surface); border: 1px solid var(--border); padding: 32px 24px; border-radius: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); width: 100%; max-width: 400px; text-align: center; }
-    .icon-svg { width: 56px; height: 56px; margin: 0 auto 16px auto; display: block; }
+    .card { background: var(--surface); border: 1px solid var(--border); padding: 28px 22px; border-radius: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); width: 100%; max-width: 420px; text-align: center; }
+    .icon-svg { width: 54px; height: 54px; margin: 0 auto 12px auto; display: block; }
     .ic-ok-circle { fill: var(--accent-soft); stroke: var(--accent); }
     .ic-ok-mark { stroke: var(--accent); }
-    h2 { margin: 0 0 8px 0; color: var(--accent); font-size: 20px; font-weight: 800; letter-spacing: -0.015em; }
-    p { margin: 0; color: var(--text-muted); font-size: 14px; line-height: 1.6; }
-    .brand { margin-top: 20px; font-size: 12px; font-weight: 800; color: var(--text-muted); letter-spacing: -0.01em; }
+    h2 { margin: 0 0 6px 0; color: var(--accent); font-size: 20px; font-weight: 800; letter-spacing: -0.015em; }
+    .lead { margin: 0; color: var(--text-muted); font-size: 13.5px; line-height: 1.55; }
+    .dash-box { margin-top: 18px; padding: 16px; border-radius: 14px; background: var(--accent-soft); border: 1px solid var(--accent-border); text-align: right; }
+    .dash-title { font-size: 14px; font-weight: 800; color: var(--accent-text); margin: 0 0 6px 0; }
+    .dash-text { font-size: 13px; color: var(--text); line-height: 1.55; margin: 0; }
+    .email-pill { display: inline-block; margin-top: 8px; padding: 4px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); font-size: 13px; font-weight: 700; color: var(--text); word-break: break-all; }
+    .btn-dash { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 44px; margin-top: 14px; background: var(--accent); color: #ffffff; text-decoration: none; border-radius: 11px; font-size: 14px; font-weight: 700; transition: background-color 0.15s; }
+    .btn-dash:hover { background: var(--accent-hover); }
+    .url-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--accent-border); font-size: 12px; color: var(--text-muted); }
+    .copy-btn { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 3px 9px; font-family: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .warn-box { margin-top: 16px; padding: 14px; border-radius: 14px; background: var(--warn-soft); border: 1px solid var(--warn-border); text-align: right; }
+    .warn-title { font-size: 13.5px; font-weight: 800; color: var(--warn-title); margin: 0 0 6px 0; }
+    .warn-desc { font-size: 12.5px; color: var(--warn-text); line-height: 1.55; margin: 0 0 8px 0; }
+    .warn-steps { margin: 0; padding-right: 18px; font-size: 12.5px; color: var(--text); line-height: 1.6; }
+    .warn-steps li { margin-bottom: 4px; }
+    .warn-steps li:last-child { margin-bottom: 0; }
+    .brand { margin-top: 18px; font-size: 12px; font-weight: 800; color: var(--text-muted); letter-spacing: -0.01em; }
   </style>
 </head>
 <body>
@@ -675,24 +941,64 @@ void handleSave()
       <circle class="ic-ok-circle" cx="26" cy="26" r="23" stroke-width="3"/>
       <path class="ic-ok-mark" d="M14 27 l8 8 l16 -16" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>
-    <h2>הנתונים נשמרו בהצלחה!</h2>
-    <p>המכשיר מאתחל ומתחבר לרשת...</p>
+    <h2>ההגדרות נשמרו בהצלחה!</h2>
+    <p class="lead">המונה מתנתק כעת מרשת ההגדרות ומתחבר לרשת ה-Wi-Fi הביתית שלך.</p>
+
+    <div class="dash-box">
+      <div class="dash-title">צפייה בנתוני הצריכה — SmartEC Dashboard</div>
+      <p class="dash-text">לאחר שהטלפון יתחבר מחדש לאינטרנט, היכנסו ללוח הבקרה של SmartEC והזינו בכניסה את כתובת האימייל שאיתה התחברתם למונה:</p>
+      <div class="email-pill" dir="ltr">%SAVED_EMAIL%</div>
+      <a class="btn-dash" href="https://smartecdashboard.vercel.app/" target="_blank" rel="noopener noreferrer">כניסה ל-SmartEC Dashboard ↗</a>
+      <div class="url-row">
+        <span dir="ltr" style="overflow:hidden; text-overflow:ellipsis;">smartecdashboard.vercel.app</span>
+        <button type="button" class="copy-btn" id="copyBtn" onclick="copyDashUrl()">העתק קישור</button>
+      </div>
+    </div>
+
+    <div class="warn-box">
+      <div class="warn-title">⚠️ הנורה על הבקר מהבהבת במהירות ברציפות?</div>
+      <p class="warn-desc">הבהוב מהיר ורציף מעיד שהבקר לא הצליח להתחבר לרשת ה-Wi-Fi שהוזנה (למשל עקב טעות בסיסמה, בחירת רשת בתדר 5GHz במקום 2.4GHz, או קליטה חלשה). במקרה כזה יש לאפס לפורטל ההגדרות ולבדוק את פרטי הרשת:</p>
+      <ol class="warn-steps">
+        <li>לחצו לחיצה קצרה על כפתור <strong>RST</strong> שעל הבקר — הנורה תידלק באור קבוע למשך 3 שניות.</li>
+        <li>בזמן שהנורה דולקת קבוע, לחצו <strong>פעם נוספת</strong> על כפתור <strong>RST</strong> (לחיצה כפולה).</li>
+        <li>רשת ההגדרות <strong>SmartMeter-Setup</strong> תיפתח מחדש — התחברו אליה, בדקו ותקנו את שם הרשת (2.4GHz) והסיסמה, ושמרו שנית.</li>
+      </ol>
+    </div>
+
     <div class="brand">SmartEC</div>
   </div>
+  <script>
+    function copyDashUrl() {
+      var u = 'https://smartecdashboard.vercel.app/';
+      var b = document.getElementById('copyBtn');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(u).then(function() { b.innerText = '✓ הועתק'; });
+      } else {
+        var t = document.createElement('textarea');
+        t.value = u;
+        document.body.appendChild(t);
+        t.select();
+        try { document.execCommand('copy'); b.innerText = '✓ הועתק'; } catch (e) {}
+        document.body.removeChild(t);
+      }
+    }
+  </script>
 </body>
 </html>
 )rawliteral";
+  html.replace("%SAVED_EMAIL%", safe_email);
   server.send(200, "text/html; charset=utf-8", html);
 
-  // השהיה של 2 שניות להצגת דף האישור - פסיקת הפולסים פועלת וסופרת ברקע
-  delay(2000);
+  // השהיה של 2.5 שניות להשלמת שליחת דף הסיום - פסיקת הפולסים פועלת וסופרת ברקע
+  delay(2500);
 
-  // גיבוי כל פולס שנקלט בזמן ההשהיה אל זיכרון ה-Flash לפני האתחול
+  // גיבוי כל פולס שנקלט בזמן ההשהיה אל זיכרון ה-Flash וה-RTC לפני האתחול
   if (pulse_count > 0)
   {
     prefs.begin("power_meter", false);
     prefs.putULong("pulses", pulse_count);
     prefs.end();
+    updateRtcBackup();
     Serial.printf("[SETUP] Preserved %lu pulse(s) captured during confirmation delay!\n", (unsigned long)pulse_count);
   }
 
@@ -701,21 +1007,23 @@ void handleSave()
 
 void handleRoot()
 {
+  last_portal_activity_ms = millis();
   prefs.begin("power_meter", true);
   String cur_ssid = prefs.getString("ssid", "");
   String cur_pass = prefs.getString("pass", "");
   uint16_t cur_imp = prefs.getUShort("imp_kwh", 100);
-  float cur_start_kwh = prefs.getFloat("start_kwh", 0.0f);
   uint16_t cur_debounce = (calculated_debounce > 0) ? (uint16_t)calculated_debounce : prefs.getUShort("debounce", 80);
   String cur_meter_name = prefs.getString("meter_name", "");
   String cur_email = prefs.getString("email", "");
   prefs.end();
 
+  String start_kwh_str = getFormattedCurrentMeterKwh();
+
   String page = FPSTR(config_html);
   page.replace("%SSID%", cur_ssid);
   page.replace("%PASS%", cur_pass);
   page.replace("%IMP%", String(cur_imp));
-  page.replace("%START_KWH%", String(cur_start_kwh, 2));
+  page.replace("%START_KWH%", start_kwh_str);
   page.replace("%DEBOUNCE%", String(cur_debounce));
   page.replace("%METER_NAME%", cur_meter_name);
   page.replace("%EMAIL%", cur_email);
@@ -728,9 +1036,28 @@ void startSetupPortal()
   Serial.println("\n[SETUP] Starting configuration portal: SmartMeter-Setup");
   disablePulseInterrupt();
   detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
+
+  // גיבוי פולסים אחרונים מ-RTC ל-Flash לפני הכניסה לפורטל כדי שיוצגו במדויק ולא יאבדו
+  prefs.begin("power_meter", false);
+  String existing_ssid = prefs.getString("ssid", "");
+  bool has_existing_config = (existing_ssid.length() > 0);
+  if (has_existing_config)
+  {
+    uint32_t saved_pulses = prefs.getULong("pulses", 0);
+    if (pulse_count > saved_pulses)
+    {
+      prefs.putULong("pulses", pulse_count);
+    }
+  }
+  prefs.end();
   test_is_running = false;
   test_state = PULSE_TEST_IDLE;
+  portal_counting_active = has_existing_config;
   pinMode(PULSE_PIN, INPUT_PULLUP);
+  if (portal_counting_active)
+  {
+    enablePulseInterrupt(); // המשך ספירת פולסים רציפה גם בזמן שהפורטל פתוח!
+  }
 
   WiFi.disconnect(true);
   delay(100);
@@ -758,6 +1085,7 @@ void startSetupPortal()
   server.on("/stop-test", handleStopTest);
   server.on("/test-status", HTTP_GET, handleTestStatus);
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/factory-reset", HTTP_POST, handleFactoryReset);
 
   // הפניה אוטומטית של כל שאר הבקשות ל-Captive Portal (302 Redirect)
   server.onNotFound([]()
@@ -773,11 +1101,30 @@ void startSetupPortal()
 
   unsigned long previousMillis = 0;
   bool ledState = LOW;
+  last_portal_activity_ms = millis();
 
   while (true)
   {
     dnsServer.processNextRequest(); // עיבוד בקשות DNS
     server.handleClient();          // טיפול בבקשות HTTP לדף ההגדרות
+
+    // הגנה על הסוללה: סגירה אוטומטית של הפורטל אחרי 5 דקות ללא פעילות (רק אם המכשיר כבר מוגדר)
+    if (has_existing_config && !test_is_running && (millis() - last_portal_activity_ms >= PORTAL_TIMEOUT_MS))
+    {
+      Serial.println("\n[SETUP] Portal inactivity timeout (5 min) reached. Saving pulses, closing AP and resuming normal operation...");
+      prefs.begin("power_meter", false);
+      prefs.putULong("pulses", pulse_count);
+      prefs.end();
+      updateRtcBackup();
+      digitalWrite(LED_PIN, HIGH);
+      dnsServer.stop();
+      server.stop();
+      WiFi.softAPdisconnect(true);
+      delay(100);
+      WiFi.mode(WIFI_OFF);
+      delay(100);
+      ESP.restart();
+    }
 
     // לוגיקת בדיקת פולסים כאשר הבדיקה פעילה
     if (test_is_running)
@@ -812,6 +1159,10 @@ void startSetupPortal()
             test_state = PULSE_TEST_SUCCESS;
             test_is_running = false;
             detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
+            if (portal_counting_active)
+            {
+              enablePulseInterrupt();
+            }
             Serial.printf("[TEST] SUCCESS! Pulse width: %lu ms, Calculated debounce: %lu ms\n",
                           measured_pulse_width, calculated_debounce);
           }
@@ -828,6 +1179,10 @@ void startSetupPortal()
         test_state = PULSE_TEST_FAILED;
         test_is_running = false;
         detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
+        if (portal_counting_active)
+        {
+          enablePulseInterrupt();
+        }
         Serial.println("[TEST] Timeout reached (120s / 2m). No 2 matching consecutive pulses detected.");
       }
     }
@@ -845,7 +1200,7 @@ void startSetupPortal()
   }
 }
 
-bool loadConfiguration(String &ssid, String &pass)
+bool loadConfiguration(String &ssid, String &pass, bool *out_rtc_survived = nullptr)
 {
   prefs.begin("power_meter", true);
   ssid = prefs.getString("ssid", "");
@@ -854,14 +1209,42 @@ bool loadConfiguration(String &ssid, String &pass)
   if (ssid.length() == 0)
   {
     prefs.end();
+    if (out_rtc_survived)
+      *out_rtc_survived = false;
     return false;
   }
 
   pulses_per_kwh_rtc = prefs.getUShort("imp_kwh", 100);
   initial_kwh_rtc = prefs.getFloat("start_kwh", 0.0f);
   debounce_time_ms = prefs.getUShort("debounce", 80); // טעינת זמן הסינון
-  pulse_count = prefs.getULong("pulses", 0);
+  uint32_t flash_pulses = prefs.getULong("pulses", 0);
   prefs.end();
+
+  // בדיקה האם גיבוי ה-RTC_NOINIT שרד (מגן על הפולסים של השעה האחרונה בלחיצה שגויה על RST!)
+  bool rtc_ok = isRtcBackupValid() && (rtc_backup.pulses >= flash_pulses);
+  if (rtc_ok)
+  {
+    pulse_count = rtc_backup.pulses;
+    hourly_save_count = rtc_backup.hourly_count;
+    // אם היו פולסים ב-RTC שטרם נשמרו ל-Flash, מגבים אותם מיד ל-Flash לביטחון מלא
+    if (pulse_count > flash_pulses)
+    {
+      prefs.begin("power_meter", false);
+      prefs.putULong("pulses", pulse_count);
+      prefs.end();
+    }
+    Serial.printf("[RTC-BACKUP] Restored %lu pulses & cycle %u/%u after reset!\n",
+                  (unsigned long)pulse_count, hourly_save_count, (unsigned int)DAILY_TX_HOURS_TARGET);
+  }
+  else
+  {
+    pulse_count = flash_pulses;
+    hourly_save_count = 0;
+    updateRtcBackup();
+  }
+
+  if (out_rtc_survived)
+    *out_rtc_survived = rtc_ok;
 
   /* [LEGACY_BATCH_MODE] last_hourly_pulse_count = pulse_count; */
   return true;
@@ -1417,6 +1800,7 @@ void sendDailyOrManualData(bool is_manual = false)
   {
     last_sync_epoch_sec = now_sec;
     hourly_save_count++;
+    updateRtcBackup();
     Serial.printf("[FLASH] Saved pulse count: %lu | Hourly cycle: %u/%u\n",
                   (unsigned long)saved_pulses, hourly_save_count, (unsigned int)DAILY_TX_HOURS_TARGET);
 
@@ -1441,6 +1825,7 @@ void sendDailyOrManualData(bool is_manual = false)
 
   // 3. הכנת חיבור Wi-Fi ושידור ל-ThingsBoard
   Serial.println("\n[ThingsBoard] Initiating WiFi transmission...");
+  bool tx_succeeded = false;
 
   String ssid, pass, tb_token;
   prefs.begin("power_meter", true);
@@ -1577,6 +1962,7 @@ void sendDailyOrManualData(bool is_manual = false)
 
       if (pub_ok)
       {
+        tx_succeeded = true;
         Serial.printf("[ThingsBoard] TX SUCCESS! Total kWh: %.3f | Batt: %.2fV\n",
                       total_kwh, current_battery_voltage);
 
@@ -1584,13 +1970,6 @@ void sendDailyOrManualData(bool is_manual = false)
         if (pending_power_loss_alert)
         {
           pending_power_loss_alert = false;
-        }
-
-        // איפוס מונה ה-24 שעות מתבצע אך ורק בשידור יומי מתוזמן (לחיצה ידנית לא מאפסת!)
-        if (!is_manual)
-        {
-          hourly_save_count = 0;
-          Serial.println("[SAMPLE] Daily TX complete. 24h counter reset to 0.");
         }
       }
       else
@@ -1612,6 +1991,31 @@ void sendDailyOrManualData(bool is_manual = false)
   {
     wl_status_t st = WiFi.status();
     Serial.printf("[WIFI ERROR] Connection failed! Final Status: %d (%s).\n", st, getWiFiStatusName(st));
+  }
+
+  // ניהול מונה המחזורים השעתי (רק בשידור מתוזמן; שידור ידני/עלייה אינו משנה את המונה)
+  if (!is_manual)
+  {
+    if (tx_succeeded)
+    {
+      hourly_save_count = 0;
+      Serial.println("[SAMPLE] Daily TX complete. 24h counter reset to 0.");
+    }
+    else if (hourly_save_count <= DAILY_TX_HOURS_TARGET)
+    {
+      // כשל בשעה ה-24: משאירים על 24 כדי שיבוצע ניסיון נוסף אחד בדיוק בשעה ה-25
+      Serial.printf("[SAMPLE] Daily TX failed at hour %u. One retry scheduled for hour %u.\n",
+                    hourly_save_count, (unsigned int)(DAILY_TX_HOURS_TARGET + 1));
+    }
+    else
+    {
+      // כשל גם בניסיון החוזר בשעה ה-25: מאפסים ל-1 כדי להמתין עוד 23 שעות עד הניסיון היומי הבא
+      hourly_save_count = (DAILY_TX_HOURS_TARGET > 1) ? 1 : 0;
+      Serial.printf("[SAMPLE] Hour %u retry also failed. Waiting %u hours until next daily TX.\n",
+                    (unsigned int)(DAILY_TX_HOURS_TARGET + 1),
+                    (unsigned int)(DAILY_TX_HOURS_TARGET - hourly_save_count));
+    }
+    updateRtcBackup();
   }
 
   WiFi.removeEvent(txDisconnectEventId);
@@ -1863,11 +2267,12 @@ void performProvisioningAndUserSetup(String ssid, String pass)
   WiFi.mode(WIFI_OFF);
 }
 
-void syncNewAttributes()
+bool syncNewAttributes()
 {
   Serial.println("[SYNC] Syncing new attributes to ThingsBoard...");
   String ssid, pass, tb_token, email, meter_name;
   float start_kwh;
+  bool sync_ok = false;
 
   prefs.begin("power_meter", true);
   ssid = prefs.getString("ssid", "");
@@ -1904,6 +2309,7 @@ void syncNewAttributes()
       delay(50);
       espClient.stop();
       Serial.println("[SYNC] Attributes updated successfully.");
+      sync_ok = true;
 
       // איפוס הדגל כדי לא לשדר שוב בהדלקות הבאות
       prefs.begin("power_meter", false);
@@ -1925,6 +2331,7 @@ void syncNewAttributes()
   WiFi.disconnect(true);
   delay(100);
   WiFi.mode(WIFI_OFF);
+  return sync_ok;
 }
 
 void setup()
@@ -1992,102 +2399,75 @@ void setup()
   }
 
   String ssid, pass;
+  esp_reset_reason_t boot_reset_reason = esp_reset_reason();
 
-  // 1. כניסה יזומה להגדרות או איפוס יצרן (באמצעות כפתור)
-  bool button_triggered = (digitalRead(RESET_BUTTON) == LOW);
-
-  // בהדלקה ראשונית או ריסט פיזי (RST), נאפשר חלון של 2 שניות ללחיצה על כפתור BOOT
-  if (!button_triggered && wakeup_reason == ESP_SLEEP_WAKEUP_UNDEFINED)
-  {
-    Serial.println("[SYSTEM] Press BOOT button within 2 seconds to enter Setup Portal or Reset...");
-    uint32_t wait_start = millis();
-    while (millis() - wait_start < 2000)
-    {
-      if (digitalRead(RESET_BUTTON) == LOW)
-      {
-        button_triggered = true;
-        break;
-      }
-      delay(15);
-    }
-  }
-
-  if (button_triggered)
-  {
-    Serial.println("[SYSTEM] Button pressed! Hold for 3 seconds for Full Factory Reset, or release for Setup Portal...");
-    digitalWrite(LED_PIN, LOW); // הדלקת לד (Active LOW) כאינדיקציה לזיהוי הלחיצה
-    uint32_t press_start = millis();
-    bool full_factory_reset = false;
-
-    // ממתינים לראות כמה זמן הכפתור מוחזק למטה
-    while (digitalRead(RESET_BUTTON) == LOW)
-    {
-      if (millis() - press_start >= 3000)
-      {
-        full_factory_reset = true;
-        break; // יציאה מהלולאה אחרי 3 שניות
-      }
-      delay(10);
-    }
-
-    if (full_factory_reset)
-    {
-      Serial.println("\n[SYSTEM] FULL FACTORY RESET TRIGGERED! Wiping ALL memory...");
-      prefs.begin("power_meter", false);
-      prefs.clear(); // מחיקה מוחלטת כולל הטוקן
-      prefs.end();
-      /* [LEGACY_BATCH_MODE] rtc_records_count = 0; // איפוס באפר הרשומות המרוכז ב-RTC */
-      hourly_save_count = 0; // איפוס מונה השעות לשידור יומי
-
-      // הבהוב מהיר בלד לאישור המחיקה המלאה (Active LOW: LOW=דולק, HIGH=כבוי)
-      for (int i = 0; i < 8; i++)
-      {
-        digitalWrite(LED_PIN, LOW);
-        delay(80);
-        digitalWrite(LED_PIN, HIGH);
-        delay(80);
-      }
-
-      // הגנה קריטית: המתנה לשחרור הכפתור כדי שהבקר לא יאתחל למצב Bootloader Flashing
-      while (digitalRead(RESET_BUTTON) == LOW)
-      {
-        delay(10);
-      }
-
-      Serial.println("[SYSTEM] All memory wiped. Restarting to provision as new...\n");
-      delay(500);
-      ESP.restart();
-    }
-    else
-    {
-      // לחיצה קצרה (פחות מ-3 שניות) - פתיחת פורטל תוך שמירת הנתונים הקיימים (לטעינה מראש בטופס)
-      Serial.println("\n[SYSTEM] SHORT PRESS: Starting Setup Portal (keeping existing settings)...");
-      digitalWrite(LED_PIN, HIGH); // כיבוי הלד
-
-      // ממתינים לשחרור הכפתור לפני פתיחת הפורטל
-      while (digitalRead(RESET_BUTTON) == LOW)
-      {
-        delay(10);
-      }
-
-      startSetupPortal();
-    }
-  }
-
-  // 2. הדלקה ראשונית (מניתוק מתח או ריסטארט אחרי הגדרות)
+  // 1. הדלקה ראשונית / לחיצה על RST / אתחול תוכנה אחרי שמירת הגדרות
+  //    (איפוס יצרן מלא אפשרי אך ורק מתוך פורטל ההגדרות עם סיסמת מנהל למניעת התנגשות MAC ב-ThingsBoard)
   if (wakeup_reason == ESP_SLEEP_WAKEUP_UNDEFINED)
   {
     Serial.println("[BOOT] Power-on or Reset detected. Loading configuration...");
-    if (!loadConfiguration(ssid, pass))
+    bool rtc_survived = false;
+
+    if (!loadConfiguration(ssid, pass, &rtc_survived))
     {
+      // מכשיר חדש או לאחר איפוס יצרן ע"י מנהל - פתיחה מיידית של פורטל ההגדרות
+      prefs.begin("power_meter", false);
+      if (prefs.getBool("drd_armed", false))
+      {
+        prefs.putBool("drd_armed", false);
+      }
+      prefs.end();
       Serial.println("[BOOT] Configuration empty. Starting setup portal...");
       startSetupPortal();
     }
     else
     {
-      // דריכת פסיקת החומרה מיד עם טעינת ההגדרות - ספירת פולסים מיידית גם בזמן ההתחברות ל-WiFi וה-Provisioning!
+      // דריכת פסיקת החומרה מיד עם טעינת ההגדרות - ספירת פולסים רציפה גם בזמן חלון ה-3 שניות והחיבור ל-WiFi!
       enablePulseInterrupt();
-      Serial.printf("[BOOT] Pulse interrupt armed immediately! Initial pulses: %lu\n", (unsigned long)pulse_count);
+      Serial.printf("[BOOT] Pulse interrupt armed immediately! Pulses: %lu (RTC survived: %s)\n",
+                    (unsigned long)pulse_count, rtc_survived ? "YES" : "NO");
+
+      // מנגנון Double-Reset (2 לחיצות על RST תוך 3 שניות -> כניסה לפורטל ההגדרות)
+      // מופעל רק בריסט פיזי / הדלקה, ומדלג באתחול תוכנה יזום (ESP_RST_SW)
+      if (boot_reset_reason != ESP_RST_SW)
+      {
+        prefs.begin("power_meter", false);
+        bool drd_armed = prefs.getBool("drd_armed", false);
+
+        if (drd_armed)
+        {
+          // לחיצה שנייה על RST בתוך חלון 3 השניות -> כניסה מיידית לפורטל ההגדרות!
+          prefs.putBool("drd_armed", false);
+          prefs.end();
+          Serial.println("\n[DRD] Double-Reset (2x RST) detected! Opening Setup Portal...");
+          digitalWrite(LED_PIN, HIGH);
+          startSetupPortal();
+        }
+        else
+        {
+          // לחיצה ראשונה על RST / עליית מתח: הדלקת נורה קבועה ל-3 שניות לזיהוי לחיצה שנייה
+          prefs.putBool("drd_armed", true);
+          prefs.end();
+          Serial.println("[DRD] LED steady ON for 3s — press RST a second time now to open Setup Portal...");
+          digitalWrite(LED_PIN, LOW); // הדלקת לד קבוע (Active LOW)
+          delay(DRD_WINDOW_MS);
+          digitalWrite(LED_PIN, HIGH); // כיבוי הלד
+
+          prefs.begin("power_meter", false);
+          prefs.putBool("drd_armed", false);
+          prefs.end();
+        }
+      }
+      else
+      {
+        // אתחול תוכנה יזום (לאחר שמירת הגדרות או Timeout של הפורטל)
+        prefs.begin("power_meter", false);
+        if (prefs.getBool("drd_armed", false))
+        {
+          prefs.putBool("drd_armed", false);
+        }
+        prefs.end();
+      }
 
       Serial.println("[BOOT] Configuration loaded successfully. Checking provisioning...");
 
@@ -2096,12 +2476,12 @@ void setup()
       bool need_attr_sync = prefs.getBool("need_attr_sync", false);
       prefs.end();
 
-      // האם העלייה היא בעקבות הגדרה ראשונית / עדכון מהפורטל (ולא הפסקת חשמל אמיתית)
+      // האם העלייה היא בעקבות הגדרה ראשונית / עדכון מהפורטל
       bool is_intentional_setup = (!is_provisioned || need_attr_sync);
 
       if (!is_provisioned)
       {
-        // מכשיר שעבר לחיצה ארוכה (או חדש לגמרי) - דורש הקצאה מלאה מול השרת
+        // מכשיר חדש שטרם הוקצה בשרת - דורש הקצאה מול ThingsBoard
         performProvisioningAndUserSetup(ssid, pass);
 
         prefs.begin("power_meter", true);
@@ -2111,33 +2491,60 @@ void setup()
         if (!is_provisioned)
         {
           Serial.println("[BOOT] Provisioning failed! Halting system with rapid LED blink...");
-          Serial.println("[BOOT] Press the button to open the setup portal and try again.");
-          // לולאה אינסופית שעוצרת את המשך פעולת הבקר ומהבהבת במהירות בנורה
+          Serial.println("[BOOT] Press RST twice (2x RST) to reopen the setup portal and check network details.");
+          // הבהוב מהיר ורציף לחיווי שגיאת חיבור (2 לחיצות על RST יפתחו מחדש את הפורטל)
           while (true)
           {
             digitalWrite(LED_PIN, HIGH);
             delay(100);
             digitalWrite(LED_PIN, LOW);
             delay(100);
-
-            // האזנה לכפתור בזמן השגיאה כדי לאפשר חילוץ ותיקון הגדרות
-            if (digitalRead(RESET_BUTTON) == LOW)
-            {
-              Serial.println("\n[SYSTEM] Button pressed during error state. Opening Setup Portal...");
-              digitalWrite(LED_PIN, HIGH); // כיבוי הלד (Active LOW)
-              while (digitalRead(RESET_BUTTON) == LOW)
-              {
-                delay(10); // המתנה לשחרור הכפתור
-              }
-              startSetupPortal();
-            }
           }
         }
       }
       else if (need_attr_sync)
       {
-        // מכשיר שעבר לחיצה קצרה - מדלג על Provisioning ומשדר רק את השיוך החדש עם הטוקן הקיים
-        syncNewAttributes();
+        // מכשיר שכבר הוקצה ועבר עדכון פרטים/רשת בפורטל
+        bool sync_ok = syncNewAttributes();
+        if (!sync_ok)
+        {
+          if (boot_reset_reason == ESP_RST_SW)
+          {
+            // החיבור לרשת החדשה נכשל מיד לאחר שמירה בפורטל:
+            // מהבהבים מהר למשך 2 דקות לחיווי ללקוח (2 לחיצות על RST יפתחו שוב את הפורטל),
+            // ואז חוזרים אוטומטית לשינה עמוקה כדי להגן על הסוללה!
+            Serial.println("[BOOT] WiFi/Attribute sync failed after portal save! Rapid LED blink for 2 minutes before Deep Sleep...");
+            uint32_t blink_start = millis();
+            while (millis() - blink_start < WIFI_ERR_BLINK_LIMIT_MS)
+            {
+              digitalWrite(LED_PIN, HIGH);
+              delay(100);
+              digitalWrite(LED_PIN, LOW);
+              delay(100);
+            }
+            digitalWrite(LED_PIN, HIGH);
+          }
+          if (last_sync_epoch_sec == 0)
+          {
+            last_sync_epoch_sec = getRtcSeconds();
+          }
+          prepareDeepSleep(true);
+          return;
+        }
+      }
+
+      // הגנה מפני לחיצה בודדת (שגויה) על RST או סגירת פורטל מ-Timeout:
+      // אם המכשיר כבר מוגדר ומוקצה, לא נדרש סנכרון חדש, וזיכרון ה-RTC שרד (לא היה ניתוק סוללה אמיתי) ->
+      // חוזרים מיד לשינה עמוקה והמשך ספירה רגילה מבלי להדליק Wi-Fi ולבזבז סוללה!
+      if (!is_intentional_setup && rtc_survived)
+      {
+        Serial.println("[BOOT] Accidental single RST / Portal timeout recovered (RTC intact). Returning directly to Deep Sleep without WiFi!");
+        if (last_sync_epoch_sec == 0)
+        {
+          last_sync_epoch_sec = getRtcSeconds();
+        }
+        prepareDeepSleep(true);
+        return;
       }
 
       Serial.println("[BOOT] Startup sequence complete. Starting normal operation.");
@@ -2147,21 +2554,13 @@ void setup()
         Serial.println("[BOOT] Intentional setup/update reboot — suppressing power_loss_detected alert.");
       }
       last_sync_epoch_sec = getRtcSeconds();
-      /* [LEGACY_BATCH_MODE]
-      if (last_successful_tx_epoch_sec == 0)
-      {
-        last_successful_tx_epoch_sec = last_sync_epoch_sec;
-      }
       enablePulseInterrupt();
-      sendHourlyData(true); // שידור נתונים ראשוני וסנכרון זמן רשת
-      */
-      enablePulseInterrupt();
-      sendDailyOrManualData(true); // שידור ראשוני בעלייה (ללא איפוס ספירת 24 שעות)
+      sendDailyOrManualData(true); // שידור ראשוני בעלייה מהגדרה או מחזרת מתח אמיתית
     }
   }
 
-  // 3. התעוררות עקב פולס פיזי מהמונה או לחיצה על כפתור שידור ידני (GPIO 5)
-  else if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO && !button_triggered)
+  // 2. התעוררות עקב פולס פיזי מהמונה או לחיצה על כפתור שידור ידני (GPIO 5)
+  else if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO)
   {
     uint64_t gpio_mask = esp_sleep_get_gpio_wakeup_status();
     bool is_manual_btn = ((gpio_mask & (1ULL << MANUAL_TX_PIN)) != 0) || (digitalRead(MANUAL_TX_PIN) == LOW);
@@ -2177,6 +2576,7 @@ void setup()
     {
       enablePulseInterrupt(); // דריכת הפסיקה לפני ההמתנה כדי לא לפספס פולסים עוקבים
       pulse_count++;
+      updateRtcBackup();
       // digitalWrite(LED_PIN, LOW); // בוטל לצורך חיסכון באנרגיה
 
       // [חיסכון בסוללה]: הדפסת פולסים בזמן אמת הושמה בהערה כדי לחסוך עבודת מעבד וחישובי float בכל פולס.
