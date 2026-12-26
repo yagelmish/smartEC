@@ -132,12 +132,12 @@ struct HourlyRecord
 // ============================================================
 RTC_DATA_ATTR volatile uint32_t pulse_count = 0;
 RTC_DATA_ATTR uint16_t pulses_per_kwh_rtc = 100;
-RTC_DATA_ATTR float initial_kwh_rtc = 0.0f;
+RTC_DATA_ATTR double initial_kwh_rtc = 0.0;
 RTC_DATA_ATTR bool pending_power_loss_alert = false;
-RTC_DATA_ATTR uint32_t last_sync_epoch_sec = 0; // חותמת זמן RTC של השמירה השעתית האחרונה
-RTC_DATA_ATTR uint32_t debounce_time_ms = 80;   // זמן סינון רעשים מותאם אישית (ברירת מחדל)
+RTC_DATA_ATTR uint32_t last_sync_epoch_sec = 0;  // חותמת זמן RTC של השמירה השעתית האחרונה
+RTC_DATA_ATTR uint32_t debounce_time_ms = 80;    // זמן סינון רעשים מותאם אישית (ברירת מחדל)
 RTC_DATA_ATTR float last_battery_voltage = 0.0f; // מתח סוללה אחרון שנמדד ונשמר בזיכרון RTC
-RTC_DATA_ATTR uint16_t hourly_save_count = 0;   // מונה מחזורים שעתיים לשידור יומי (24 = שידור יומי, 25 = ניסיון חוזר יחיד)
+RTC_DATA_ATTR uint16_t hourly_save_count = 0;    // מונה מחזורים שעתיים לשידור יומי (24 = שידור יומי, 25 = ניסיון חוזר יחיד)
 
 // ============================================================
 // גיבוי RTC_NOINIT_ATTR להגנה על פולסים בלחיצה שגויה על כפתור RST
@@ -148,33 +148,34 @@ struct RtcPulseBackup
   uint32_t magic;
   uint32_t pulses;
   uint16_t hourly_count;
-  uint16_t reserved;
+  uint16_t power_loss_pending; // 1 = ממתינה התראת נפילת מתח לשידור הבא, 0 = אין התראה ממתינה
   uint32_t checksum;
 };
 
 RTC_NOINIT_ATTR RtcPulseBackup rtc_backup;
 #define RTC_BACKUP_MAGIC 0x534D4543UL // "SMEC"
 
-static inline __attribute__((always_inline)) uint32_t calcRtcBackupChecksum(uint32_t pulses, uint16_t hourly_count)
+static inline __attribute__((always_inline)) uint32_t calcRtcBackupChecksum(uint32_t pulses, uint16_t hourly_count, uint16_t power_loss_pending)
 {
-  return RTC_BACKUP_MAGIC ^ (pulses * 2654435761UL) ^ ((uint32_t)hourly_count << 16) ^ 0xA5A55A5AUL;
+  return RTC_BACKUP_MAGIC ^ (pulses * 2654435761UL) ^ ((uint32_t)hourly_count << 16) ^ ((uint32_t)power_loss_pending * 0x1357UL) ^ 0xA5A55A5AUL;
 }
 
 static inline __attribute__((always_inline)) void updateRtcBackup()
 {
   uint32_t p = pulse_count;
   uint16_t h = hourly_save_count;
+  uint16_t pl = pending_power_loss_alert ? 1 : 0;
   rtc_backup.magic = RTC_BACKUP_MAGIC;
   rtc_backup.pulses = p;
   rtc_backup.hourly_count = h;
-  rtc_backup.reserved = 0;
-  rtc_backup.checksum = calcRtcBackupChecksum(p, h);
+  rtc_backup.power_loss_pending = pl;
+  rtc_backup.checksum = calcRtcBackupChecksum(p, h, pl);
 }
 
 static inline bool isRtcBackupValid()
 {
   return (rtc_backup.magic == RTC_BACKUP_MAGIC) &&
-         (rtc_backup.checksum == calcRtcBackupChecksum(rtc_backup.pulses, rtc_backup.hourly_count));
+         (rtc_backup.checksum == calcRtcBackupChecksum(rtc_backup.pulses, rtc_backup.hourly_count, rtc_backup.power_loss_pending));
 }
 
 static inline void clearRtcBackup()
@@ -275,10 +276,9 @@ const char config_html[] PROGMEM = R"rawliteral(
     .footer-note { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-top: 16px; }
     .footer-note svg { width: 14px; height: 14px; }
     .admin-divider { border-top: 1px dashed var(--border); margin-top: 16px; padding-top: 12px; text-align: center; }
-    .admin-toggle { color: var(--text-muted); font-size: 11.5px; text-decoration: none; opacity: 0.85; cursor: pointer; }
-    .admin-toggle:hover { opacity: 1; text-decoration: underline; }
-    .admin-box { display: none; margin-top: 12px; padding: 14px; border-radius: 12px; background: var(--danger-soft); border: 1px solid var(--danger-border); text-align: right; }
-    .admin-warn { font-size: 12px; color: var(--danger-text); line-height: 1.5; margin-bottom: 10px; }
+    .admin-toggle { background: none; border: none; padding: 4px 8px; font-family: inherit; color: var(--text-muted); font-size: 11.5px; text-decoration: underline; text-underline-offset: 3px; opacity: 0.85; cursor: pointer; }
+    .admin-toggle:hover { opacity: 1; color: var(--text); }
+    .admin-box { display: none; margin-top: 12px; padding: 14px; border-radius: 12px; background: var(--surface-muted); border: 1px solid var(--border); text-align: right; }
     .admin-err { display: none; font-size: 12px; font-weight: 600; color: var(--danger-text); margin-top: 8px; }
   </style>
 </head>
@@ -369,7 +369,7 @@ const char config_html[] PROGMEM = R"rawliteral(
         <input type="number" name="imp" value="%IMP%" min="1" max="30000" required>
 
         <label>קריאת מונה נוכחית (kWh):</label>
-        <input type="number" step="0.001" name="start_kwh" value="%START_KWH%" min="0" required>
+        <input type="number" step="0.01" name="start_kwh" value="%START_KWH%" min="0" required>
         <span class="field-note">יש לוודא מול ערך המונה הנוכחי</span>
 
         <label>זמן סינון רעשים (ms):</label>
@@ -390,17 +390,16 @@ const char config_html[] PROGMEM = R"rawliteral(
       <span>אותה כתובת מייל תשמש לכניסה לאתר SmartEC</span>
     </div>
 
-    <!-- איפוס הגדרות יצרן - בלעדי מתוך הפורטל ומוגן בסיסמת מנהל למניעת איפוס ע"י לקוח והתנגשות MAC ב-ThingsBoard -->
+    <!-- איפוס הגדרות יצרן - בשלב זה מוצגת רק דרישת סיסמת מנהל; דף האזהרה והאיפוס הסופי מוצג רק לאחר אימות הסיסמה -->
     <div class="admin-divider">
-      <a href="javascript:void(0)" class="admin-toggle" onclick="toggleAdminBox()">איפוס הגדרות יצרן (מנהל מערכת בלבד)</a>
+      <button type="button" class="admin-toggle" onclick="toggleAdminBox()">איפוס הגדרות יצרן</button>
       <div id="adminResetBox" class="admin-box">
-        <div class="admin-warn">
-          <strong>אזהרה למנהל:</strong> איפוס מלא מוחק את הטוקן והנתונים מהבקר. במכשיר שכבר הוקצה ב-ThingsBoard יש להסיר את ההתקן מהשרת לפני הקצאה מחדש למניעת התנגשות MAC.
-        </div>
-        <label style="margin-top:0; color:var(--danger-text);">סיסמת מנהל:</label>
-        <input type="password" id="adminPassInput" placeholder="הזן סיסמת מנהל" dir="ltr" autocomplete="off">
-        <div id="adminErrMsg" class="admin-err"></div>
-        <button type="button" class="btn btn-retry" id="adminResetBtn" onclick="runAdminReset()" style="margin-top:12px; height:40px; font-size:13px;">מחק הכל ובצע איפוס יצרן</button>
+        <form id="adminAuthForm" action="/factory-reset-auth" method="POST" onsubmit="return verifyAdminBeforeNav(event)">
+          <label style="margin-top:0;">סיסמת מנהל:</label>
+          <input type="password" name="admin_pass" id="adminPassInput" placeholder="הזן סיסמת מנהל" dir="ltr" autocomplete="off" required>
+          <div id="adminErrMsg" class="admin-err"></div>
+          <button type="submit" class="btn btn-retry" id="adminResetBtn" style="margin-top:12px; height:40px; font-size:13px;">איפוס הגדרות יצרן</button>
+        </form>
       </div>
     </div>
   </div>
@@ -408,6 +407,7 @@ const char config_html[] PROGMEM = R"rawliteral(
 
   <script>
     var pollTimer = null;
+    var adminVerifiedPass = false;
 
     function toggleAdminBox() {
       var box = document.getElementById('adminResetBox');
@@ -416,53 +416,48 @@ const char config_html[] PROGMEM = R"rawliteral(
       box.style.display = (box.style.display === 'block') ? 'none' : 'block';
     }
 
-    function runAdminReset() {
+    function verifyAdminBeforeNav(ev) {
+      if (adminVerifiedPass) return true;
       var passEl = document.getElementById('adminPassInput');
       var errEl = document.getElementById('adminErrMsg');
       var btnEl = document.getElementById('adminResetBtn');
+      var formEl = document.getElementById('adminAuthForm');
       var pass = passEl.value;
 
       if (!pass) {
+        if (ev && ev.preventDefault) ev.preventDefault();
         errEl.innerText = 'יש להזין סיסמת מנהל.';
         errEl.style.display = 'block';
-        return;
+        return false;
       }
 
-      if (!confirm('האם לבצע איפוס הגדרות יצרן מלא? כל נתוני המונה והטוקן יימחקו לצמיתות.')) {
-        return;
-      }
-
+      if (ev && ev.preventDefault) ev.preventDefault();
       errEl.style.display = 'none';
       btnEl.disabled = true;
       btnEl.innerText = 'מאמת סיסמה...';
 
-      fetch('/factory-reset', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'admin_pass=' + encodeURIComponent(pass)
-      })
-        .then(function(r) { return r.json().then(function(d) { return { code: r.status, data: d }; }); })
-        .then(function(res) {
-          if (res.code === 200 && res.data.status === 'ok') {
-            document.querySelector('.card').innerHTML =
-              '<div style="text-align:center; padding:16px 4px;">' +
-              '<h2 style="color:var(--danger); margin-bottom:8px;">איפוס הגדרות יצרן מתבצע...</h2>' +
-              '<p style="font-size:14px; color:var(--text-muted); line-height:1.6; margin:0;">כל הזיכרון נמחק כעת והבקר מאתחל את עצמו מחדש.</p>' +
-              '</div>';
-          } else {
-            errEl.innerText = (res.data && res.data.message) ? res.data.message : 'סיסמת מנהל שגויה.';
-            errEl.style.display = 'block';
-            passEl.value = '';
-            btnEl.disabled = false;
-            btnEl.innerText = 'מחק הכל ובצע איפוס יצרן';
-          }
-        })
-        .catch(function() {
-          errEl.innerText = 'שגיאת תקשורת מול הבקר, נסה שוב.';
-          errEl.style.display = 'block';
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/factory-reset-verify', true);
+      xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+      xhr.onreadystatechange = function() {
+        if (xhr.readyState !== 4) return;
+        if (xhr.status === 200) {
+          adminVerifiedPass = true;
+          formEl.submit();
+        } else if (xhr.status === 403) {
           btnEl.disabled = false;
-          btnEl.innerText = 'מחק הכל ובצע איפוס יצרן';
-        });
+          btnEl.innerText = 'איפוס הגדרות יצרן';
+          passEl.value = '';
+          errEl.innerText = 'סיסמת מנהל שגויה.';
+          errEl.style.display = 'block';
+        } else {
+          // גיבוי מלא למקרה ש-XHR נחסם ב-Captive Portal: שליחה ישירה של הטופס לשרת
+          adminVerifiedPass = true;
+          formEl.submit();
+        }
+      };
+      xhr.send('admin_pass=' + encodeURIComponent(pass));
+      return false;
     }
 
     function resetViews() {
@@ -647,28 +642,46 @@ uint32_t measured_pulse_width = 0;
 uint32_t calculated_debounce = 0;
 uint32_t last_portal_activity_ms = 0;
 
+double readStartKwhFromPrefs(Preferences &p)
+{
+  size_t len = p.getBytesLength("start_kwh");
+  if (len == sizeof(double))
+  {
+    return p.getDouble("start_kwh", 0.0);
+  }
+  if (len == sizeof(float))
+  {
+    return (double)p.getFloat("start_kwh", 0.0f);
+  }
+  return 0.0;
+}
+
+String formatKwh2(double kwh)
+{
+  if (kwh < 0.0)
+    kwh = 0.0;
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%.2f", kwh);
+  return String(buf);
+}
+
 String getFormattedCurrentMeterKwh()
 {
   prefs.begin("power_meter", true);
   String cur_ssid = prefs.getString("ssid", "");
   uint16_t cur_imp = prefs.getUShort("imp_kwh", 100);
-  float base_start_kwh = prefs.getFloat("start_kwh", 0.0f);
+  double base_start_kwh = readStartKwhFromPrefs(prefs);
   uint32_t saved_pulses = prefs.getULong("pulses", 0);
   prefs.end();
 
-  float cur_meter_kwh = base_start_kwh;
+  double cur_meter_kwh = base_start_kwh;
   if (cur_ssid.length() > 0 && cur_imp > 0)
   {
     uint32_t effective_pulses = (pulse_count > saved_pulses) ? pulse_count : saved_pulses;
-    cur_meter_kwh = base_start_kwh + ((float)effective_pulses / (float)cur_imp);
+    cur_meter_kwh = base_start_kwh + ((double)effective_pulses / (double)cur_imp);
   }
 
-  String kwh_str = String(cur_meter_kwh, 3);
-  if (kwh_str.endsWith("0"))
-  {
-    kwh_str.remove(kwh_str.length() - 1);
-  }
-  return kwh_str;
+  return formatKwh2(cur_meter_kwh);
 }
 
 void executeFactoryReset()
@@ -810,22 +823,229 @@ void handleStopTest()
   server.send(200, "application/json", json);
 }
 
-void handleFactoryReset()
+String urlDecodeValue(const String &src)
+{
+  String out;
+  out.reserve(src.length());
+  for (unsigned int i = 0; i < src.length(); i++)
+  {
+    char c = src[i];
+    if (c == '+')
+    {
+      out += ' ';
+    }
+    else if (c == '%' && i + 2 < src.length())
+    {
+      auto hexVal = [](char h) -> int
+      {
+        if (h >= '0' && h <= '9')
+          return h - '0';
+        if (h >= 'a' && h <= 'f')
+          return h - 'a' + 10;
+        if (h >= 'A' && h <= 'F')
+          return h - 'A' + 10;
+        return -1;
+      };
+      int hi = hexVal(src[i + 1]);
+      int lo = hexVal(src[i + 2]);
+      if (hi >= 0 && lo >= 0)
+      {
+        out += (char)((hi << 4) | lo);
+        i += 2;
+      }
+      else
+      {
+        out += c;
+      }
+    }
+    else
+    {
+      out += c;
+    }
+  }
+  return out;
+}
+
+String extractAdminPassFromRequest()
+{
+  String admin_pass = server.arg("admin_pass");
+  if (admin_pass.length() == 0 && server.hasArg("plain"))
+  {
+    String raw = server.arg("plain");
+    int idx = raw.indexOf("admin_pass=");
+    if (idx >= 0)
+    {
+      int start = idx + 11;
+      int amp = raw.indexOf('&', start);
+      String encoded = (amp >= 0) ? raw.substring(start, amp) : raw.substring(start);
+      admin_pass = urlDecodeValue(encoded);
+    }
+  }
+  return admin_pass;
+}
+
+bool isValidAdminPassword(const String &admin_pass)
+{
+  return (admin_pass.length() > 0 && admin_pass == String(SECRET_ADMIN_RESET_PASS));
+}
+
+void handleFactoryResetVerify()
 {
   last_portal_activity_ms = millis();
-  String admin_pass = server.arg("admin_pass");
-
-  if (admin_pass.length() == 0 || admin_pass != String(SECRET_ADMIN_RESET_PASS))
+  String admin_pass = extractAdminPassFromRequest();
+  if (!isValidAdminPassword(admin_pass))
   {
-    Serial.println("[SETUP] Rejected web factory reset attempt (invalid admin password).");
-    delay(600); // השהיה קצרה למניעת ניסיונות ניחוש מהירים
-    server.send(403, "application/json; charset=utf-8", "{\"status\":\"forbidden\",\"message\":\"סיסמת מנהל שגויה\"}");
+    Serial.println("[SETUP] Rejected admin password verification.");
+    delay(500);
+    server.send(403, "application/json; charset=utf-8", "{\"status\":\"forbidden\"}");
+    return;
+  }
+  server.send(200, "application/json; charset=utf-8", "{\"status\":\"ok\"}");
+}
+
+void handleFactoryResetAuthPage()
+{
+  last_portal_activity_ms = millis();
+  String admin_pass = extractAdminPassFromRequest();
+
+  if (!isValidAdminPassword(admin_pass))
+  {
+    Serial.println("[SETUP] Unauthorized access attempt to factory reset warning page.");
+    delay(500);
+    String deniedHtml = R"rawliteral(
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>סיסמה שגויה — SmartEC</title>
+  <style>
+    :root { --bg:#f8fafc; --surface:#ffffff; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --danger:#e11d48; --accent:#059669; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#0b1120; --surface:#111827; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; } }
+    * { box-sizing: border-box; }
+    body { font-family: "Heebo", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; }
+    .card { background: var(--surface); border: 1px solid var(--border); padding: 28px 22px; border-radius: 16px; width: 100%; max-width: 400px; text-align: center; }
+    h2 { margin: 0 0 8px 0; color: var(--danger); font-size: 19px; font-weight: 800; }
+    p { margin: 0 0 18px 0; color: var(--text-muted); font-size: 14px; }
+    a.btn { display: flex; align-items: center; justify-content: center; height: 44px; background: var(--accent); color: #fff; text-decoration: none; border-radius: 12px; font-size: 14px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>סיסמת מנהל שגויה</h2>
+    <p>הגישה לאיפוס הגדרות יצרן מותרת למנהל מערכת בלבד.</p>
+    <a class="btn" href="/">חזרה להגדרות המונה</a>
+  </div>
+</body>
+</html>
+)rawliteral";
+    server.send(403, "text/html; charset=utf-8", deniedHtml);
     return;
   }
 
-  Serial.println("[SETUP] Admin password verified! Triggering factory reset...");
-  server.send(200, "application/json; charset=utf-8", "{\"status\":\"ok\"}");
-  delay(600); // מתן זמן לדפדפן לקבל את התשובה לפני ניתוק ה-AP
+  String safe_pass = admin_pass;
+  safe_pass.replace("&", "&amp;");
+  safe_pass.replace("\"", "&quot;");
+  safe_pass.replace("<", "&lt;");
+  safe_pass.replace(">", "&gt;");
+
+  String warnHtml = R"rawliteral(
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>אזהרה — איפוס הגדרות יצרן</title>
+  <style>
+    :root { --bg:#f8fafc; --surface:#ffffff; --surface-muted:#f1f5f9; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --danger:#e11d48; --danger-hover:#be123c; --danger-soft:#fff1f2; --danger-border:#fecdd3; --danger-text:#be123c; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#0b1120; --surface:#111827; --surface-muted:#1e293b; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; --danger-soft:rgba(244,63,94,0.13); --danger-border:rgba(244,63,94,0.35); --danger-text:#fda4af; }
+    }
+    * { box-sizing: border-box; }
+    body { font-family: "Heebo", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: var(--bg); color: var(--text); display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; -webkit-font-smoothing: antialiased; }
+    .card { background: var(--surface); border: 1px solid var(--border); padding: 28px 22px; border-radius: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.05); width: 100%; max-width: 420px; text-align: center; }
+    .icon-svg { width: 54px; height: 54px; margin: 0 auto 12px auto; display: block; }
+    .ic-circle { fill: var(--danger-soft); stroke: var(--danger); }
+    .ic-mark { stroke: var(--danger); }
+    .ic-dot { fill: var(--danger); }
+    h2 { margin: 0 0 12px 0; color: var(--danger); font-size: 20px; font-weight: 800; letter-spacing: -0.015em; }
+    .warn-box { background: var(--danger-soft); border: 1px solid var(--danger-border); border-radius: 12px; padding: 14px; text-align: right; font-size: 13.5px; color: var(--danger-text); line-height: 1.6; margin-bottom: 18px; }
+    .warn-box p { margin: 0 0 10px 0; }
+    .warn-box p:last-child { margin-bottom: 0; }
+    .btn-final { display: flex; align-items: center; justify-content: center; width: 100%; height: 46px; background: var(--danger); color: #ffffff; border: none; border-radius: 12px; font-family: inherit; font-size: 14.5px; font-weight: 700; cursor: pointer; transition: background-color 0.15s; }
+    .btn-final:hover { background: var(--danger-hover); }
+    .btn-back { display: flex; align-items: center; justify-content: center; width: 100%; height: 42px; margin-top: 10px; background: var(--surface-muted); color: var(--text); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; font-size: 13.5px; font-weight: 600; }
+    .brand { margin-top: 18px; font-size: 12px; font-weight: 800; color: var(--text-muted); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <svg class="icon-svg" viewBox="0 0 52 52">
+      <circle class="ic-circle" cx="26" cy="26" r="23" stroke-width="3"/>
+      <line class="ic-mark" x1="26" y1="15" x2="26" y2="30" stroke-width="3.5" stroke-linecap="round"/>
+      <circle class="ic-dot" cx="26" cy="37" r="2.2"/>
+    </svg>
+    <h2>אזהרה — איפוס הגדרות יצרן</h2>
+    <div class="warn-box">
+      <p><strong>שים לב:</strong> פעולה זו תמחק לצמיתות את כל נתוני המונה, קריאת הקוט"ש הנוכחית, הגדרות ה-Wi-Fi והטוקן השמור בבקר.</p>
+      <p><strong>חשוב למנהל מערכת:</strong> במכשיר שכבר הוקצה בשרת <strong>ThingsBoard</strong>, חובה להסיר תחילה את ההתקן מהשרת לפני ביצוע הקצאה מחדש, כדי למנוע התנגשות כתובת MAC.</p>
+    </div>
+    <form action="/factory-reset" method="POST">
+      <input type="hidden" name="admin_pass" value="%ADMIN_PASS%">
+      <button type="submit" class="btn-final">ביצוע איפוס סופי</button>
+    </form>
+    <a class="btn-back" href="/">ביטול וחזרה להגדרות</a>
+    <div class="brand">SmartEC</div>
+  </div>
+</body>
+</html>
+)rawliteral";
+  warnHtml.replace("%ADMIN_PASS%", safe_pass);
+  server.send(200, "text/html; charset=utf-8", warnHtml);
+}
+
+void handleFactoryReset()
+{
+  last_portal_activity_ms = millis();
+  String admin_pass = extractAdminPassFromRequest();
+
+  if (!isValidAdminPassword(admin_pass))
+  {
+    Serial.println("[SETUP] Rejected web factory reset attempt (invalid admin password).");
+    delay(600);
+    server.sendHeader("Location", "/", true);
+    server.send(302, "text/plain", "");
+    return;
+  }
+
+  Serial.println("[SETUP] Admin password verified! Executing final factory reset...");
+  String doneHtml = R"rawliteral(
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>איפוס יצרן מתבצע — SmartEC</title>
+  <style>
+    :root { --bg:#f8fafc; --surface:#ffffff; --border:#e2e8f0; --text:#0f172a; --text-muted:#64748b; --danger:#e11d48; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#0b1120; --surface:#111827; --border:#1f2937; --text:#f8fafc; --text-muted:#94a3b8; } }
+    * { box-sizing: border-box; }
+    body { font-family: "Heebo", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; }
+    .card { background: var(--surface); border: 1px solid var(--border); padding: 28px 22px; border-radius: 16px; width: 100%; max-width: 400px; text-align: center; }
+    h2 { margin: 0 0 8px 0; color: var(--danger); font-size: 20px; font-weight: 800; }
+    p { margin: 0; color: var(--text-muted); font-size: 14px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>איפוס הגדרות יצרן מתבצע...</h2>
+    <p>כל הזיכרון נמחק כעת והבקר מאתחל את עצמו מחדש.</p>
+  </div>
+</body>
+</html>
+)rawliteral";
+  server.send(200, "text/html; charset=utf-8", doneHtml);
+  delay(800); // מתן זמן לדפדפן להציג את דף הסיום לפני ניתוק ה-AP
   executeFactoryReset();
 }
 
@@ -842,9 +1062,11 @@ void handleSave()
   if (imp <= 0 || imp > 30000)
     imp = 100;
 
-  float start_kwh = server.arg("start_kwh").toFloat();
-  if (start_kwh < 0)
-    start_kwh = 0.0f;
+  double start_kwh = strtod(server.arg("start_kwh").c_str(), nullptr);
+  if (start_kwh < 0.0)
+    start_kwh = 0.0;
+  // עיגול ל-2 ספרות אחרי הנקודה בהתאם לתצוגת מוני החשמל
+  start_kwh = floor((start_kwh * 100.0) + 0.5) / 100.0;
 
   int debounce = server.arg("debounce").toInt();
   if (debounce <= 0 && calculated_debounce > 0)
@@ -856,6 +1078,7 @@ void handleSave()
   detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
   debounce_time_ms = (uint32_t)debounce;
   pulse_count = 0;
+  pending_power_loss_alert = false;
   updateRtcBackup();
   enablePulseInterrupt();
   Serial.println("\n[SETUP] Pulse interrupt ARMED immediately! Counting pulses in background...");
@@ -880,7 +1103,7 @@ void handleSave()
   prefs.putString("ssid", ssid);
   prefs.putString("pass", pass);
   prefs.putUShort("imp_kwh", (uint16_t)imp);
-  prefs.putFloat("start_kwh", start_kwh);
+  prefs.putDouble("start_kwh", start_kwh);
   prefs.putUShort("debounce", (uint16_t)debounce);
 
   // שמירת שם המונה והמייל
@@ -1085,6 +1308,8 @@ void startSetupPortal()
   server.on("/stop-test", handleStopTest);
   server.on("/test-status", HTTP_GET, handleTestStatus);
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/factory-reset-verify", HTTP_POST, handleFactoryResetVerify);
+  server.on("/factory-reset-auth", HTTP_POST, handleFactoryResetAuthPage);
   server.on("/factory-reset", HTTP_POST, handleFactoryReset);
 
   // הפניה אוטומטית של כל שאר הבקשות ל-Captive Portal (302 Redirect)
@@ -1215,7 +1440,7 @@ bool loadConfiguration(String &ssid, String &pass, bool *out_rtc_survived = null
   }
 
   pulses_per_kwh_rtc = prefs.getUShort("imp_kwh", 100);
-  initial_kwh_rtc = prefs.getFloat("start_kwh", 0.0f);
+  initial_kwh_rtc = readStartKwhFromPrefs(prefs);
   debounce_time_ms = prefs.getUShort("debounce", 80); // טעינת זמן הסינון
   uint32_t flash_pulses = prefs.getULong("pulses", 0);
   prefs.end();
@@ -1226,6 +1451,10 @@ bool loadConfiguration(String &ssid, String &pass, bool *out_rtc_survived = null
   {
     pulse_count = rtc_backup.pulses;
     hourly_save_count = rtc_backup.hourly_count;
+    if (rtc_backup.power_loss_pending)
+    {
+      pending_power_loss_alert = true;
+    }
     // אם היו פולסים ב-RTC שטרם נשמרו ל-Flash, מגבים אותם מיד ל-Flash לביטחון מלא
     if (pulse_count > flash_pulses)
     {
@@ -1938,11 +2167,11 @@ void sendDailyOrManualData(bool is_manual = false)
         prefs.putULong("pulses", latest_pulses);
         prefs.end();
       }
-      float total_kwh = initial_kwh_rtc + ((float)latest_pulses / (float)pulses_per_kwh_rtc);
+      double total_kwh = initial_kwh_rtc + ((double)latest_pulses / (double)pulses_per_kwh_rtc);
 
-      // בניית JSON פשוט ללא חותמת זמן (ThingsBoard מוסיף חותמת זמן אוטומטית בקבלה)
+      // בניית JSON פשוט ללא חותמת זמן (ThingsBoard מוסיף חותמת זמן אוטומטית בקבלה) — 2 ספרות אחרי הנקודה
       String payload = "{";
-      payload += "\"total_kwh\":" + String(total_kwh, 3);
+      payload += "\"total_kwh\":" + formatKwh2(total_kwh);
       payload += ",\"battery_voltage\":" + String(current_battery_voltage, 2);
       if (pending_power_loss_alert)
       {
@@ -1963,13 +2192,14 @@ void sendDailyOrManualData(bool is_manual = false)
       if (pub_ok)
       {
         tx_succeeded = true;
-        Serial.printf("[ThingsBoard] TX SUCCESS! Total kWh: %.3f | Batt: %.2fV\n",
+        Serial.printf("[ThingsBoard] TX SUCCESS! Total kWh: %.2f | Batt: %.2fV\n",
                       total_kwh, current_battery_voltage);
 
         // איפוס דגל נפילת המתח מתבצע רק לאחר אישור שידור מוצלח
         if (pending_power_loss_alert)
         {
           pending_power_loss_alert = false;
+          updateRtcBackup();
         }
       }
       else
@@ -2177,14 +2407,14 @@ void performProvisioningAndUserSetup(String ssid, String pass)
       prefs.putString("tb_token", provisioned_token); // שומרים בשם "tb_token"
       String email = prefs.getString("email", "");
       String meter_name = prefs.getString("meter_name", "");
-      float start_kwh = prefs.getFloat("start_kwh", 0.0f);
+      double start_kwh = readStartKwhFromPrefs(prefs);
       prefs.end();
 
       // 2. שליחת פרטי הלקוח ל-Attributes בעזרת הטוקן החדש שקיבלנו!
       Serial.println("[PROVISION] Attempting to connect to send attributes with New Token...");
       if (mqttClient.connect("SmartMeter_ESP32", provisioned_token.c_str(), NULL))
       {
-        String attrPayload = "{\"email\":\"" + email + "\",\"label\":\"" + meter_name + "\", \"last_month_read\":" + String(start_kwh) + "}";
+        String attrPayload = "{\"email\":\"" + email + "\",\"label\":\"" + meter_name + "\", \"last_month_read\":" + formatKwh2(start_kwh) + "}";
         Serial.println("[PROVISION] Sending Attributes Payload: " + attrPayload);
 
         mqttClient.publish("v1/devices/me/attributes", attrPayload.c_str());
@@ -2271,7 +2501,7 @@ bool syncNewAttributes()
 {
   Serial.println("[SYNC] Syncing new attributes to ThingsBoard...");
   String ssid, pass, tb_token, email, meter_name;
-  float start_kwh;
+  double start_kwh;
   bool sync_ok = false;
 
   prefs.begin("power_meter", true);
@@ -2280,7 +2510,7 @@ bool syncNewAttributes()
   tb_token = prefs.getString("tb_token", "");
   email = prefs.getString("email", "");
   meter_name = prefs.getString("meter_name", "");
-  start_kwh = prefs.getFloat("start_kwh", 0.0f);
+  start_kwh = readStartKwhFromPrefs(prefs);
   prefs.end();
 
   WiFi.mode(WIFI_STA);
@@ -2301,7 +2531,7 @@ bool syncNewAttributes()
 
     if (mqttClient.connect("SmartMeter_ESP32", tb_token.c_str(), NULL))
     {
-      String attrPayload = "{\"email\":\"" + email + "\",\"label\":\"" + meter_name + "\", \"last_month_read\":" + String(start_kwh) + "}";
+      String attrPayload = "{\"email\":\"" + email + "\",\"label\":\"" + meter_name + "\", \"last_month_read\":" + formatKwh2(start_kwh) + "}";
       mqttClient.publish("v1/devices/me/attributes", attrPayload.c_str());
 
       delay(500);
@@ -2533,12 +2763,23 @@ void setup()
         }
       }
 
-      // הגנה מפני לחיצה בודדת (שגויה) על RST או סגירת פורטל מ-Timeout:
-      // אם המכשיר כבר מוגדר ומוקצה, לא נדרש סנכרון חדש, וזיכרון ה-RTC שרד (לא היה ניתוק סוללה אמיתי) ->
-      // חוזרים מיד לשינה עמוקה והמשך ספירה רגילה מבלי להדליק Wi-Fi ולבזבז סוללה!
-      if (!is_intentional_setup && rtc_survived)
+      // במידה והעלייה אינה מהגדרה/עדכון יזום בפורטל:
+      // - בניתוק מתח או בלחיצה בודדת על RST שלא הסתיימו בפתיחת הפורטל (boot_reset_reason != ESP_RST_SW):
+      //   שומרים בזיכרון את הדגל pending_power_loss_alert כדי שישודר בשידור הבא (היומי או הידני) וחוזרים מיד לשינה עמוקה ללא הפעלת Wi-Fi!
+      // - בחזרה מ-Timeout של הפורטל (ESP_RST_SW): חוזרים מיד לשינה עמוקה מבלי להרים דגל נפילת מתח חדש.
+      if (!is_intentional_setup)
       {
-        Serial.println("[BOOT] Accidental single RST / Portal timeout recovered (RTC intact). Returning directly to Deep Sleep without WiFi!");
+        if (boot_reset_reason != ESP_RST_SW)
+        {
+          pending_power_loss_alert = true;
+          updateRtcBackup();
+          Serial.println("[BOOT] Power disconnect / single RST detected (no portal opened). Saved power_loss_detected flag for next TX & sleeping without WiFi!");
+        }
+        else
+        {
+          Serial.println("[BOOT] Portal timeout restart recovered. Returning directly to Deep Sleep without WiFi!");
+        }
+
         if (last_sync_epoch_sec == 0)
         {
           last_sync_epoch_sec = getRtcSeconds();
@@ -2547,15 +2788,12 @@ void setup()
         return;
       }
 
-      Serial.println("[BOOT] Startup sequence complete. Starting normal operation.");
-      pending_power_loss_alert = !is_intentional_setup;
-      if (is_intentional_setup)
-      {
-        Serial.println("[BOOT] Intentional setup/update reboot — suppressing power_loss_detected alert.");
-      }
+      Serial.println("[BOOT] Intentional setup/update complete. Sending initial telemetry...");
+      pending_power_loss_alert = false;
+      updateRtcBackup();
       last_sync_epoch_sec = getRtcSeconds();
       enablePulseInterrupt();
-      sendDailyOrManualData(true); // שידור ראשוני בעלייה מהגדרה או מחזרת מתח אמיתית
+      sendDailyOrManualData(true); // שידור ראשוני מיד לאחר סיום הגדרה/עדכון בפורטל
     }
   }
 
